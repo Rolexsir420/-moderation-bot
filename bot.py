@@ -379,7 +379,7 @@ async def fetch_channel_messages(client, chat_id):
                 # too far behind: skip ahead to now (old messages are not worth acting on)
                 pts = diff.dialog.pts
                 print(f"[fetcher] {chat_id} was too far behind, skipped to now", flush=True)
-            else:
+            elif isinstance(diff, raw.types.updates.ChannelDifference):
                 pts = diff.pts
                 users = {u.id: u for u in diff.users}
                 chats = {c.id: c for c in diff.chats}
@@ -390,6 +390,11 @@ async def fetch_channel_messages(client, chat_id):
                         await _run_fetched(client, upd.message, users, chats, is_edit=True)
                 if not diff.final:
                     wait = 0
+            else:
+                # not a difference (e.g. BadMsgNotification from a clock sync):
+                # keep pts unchanged and retry, so no updates are skipped
+                print(f"[fetcher] {chat_id}: got {type(diff).__name__}, retrying", flush=True)
+                wait = 5
         except FloodWait as e:
             wait = e.value + 1
         except Exception as e:
