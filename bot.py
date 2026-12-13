@@ -33,11 +33,12 @@ Pipeline per message:
 """
 
 import asyncio
+import re
 import os
 from datetime import datetime, timezone, timedelta
 
 from pyrogram.raw.functions.updates import GetState
-from pyrogram import Client, filters, raw
+from pyrogram import Client, enums, filters, raw
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
@@ -71,10 +72,14 @@ CATEGORY_REASONS = [
     ("caste_hate", "no hate speech"),
     ("fake_id_accusation", "dont call members fake id - you have no permission to judge anyones identity"),
     ("group_exchange", "no group exchange"),
+    ("sex_offer", "no 18+ talk in groupchat"),
+    ("dm_request", "no dm"),
+    ("paid_group_ad", "no scam/paid content"),
+    ("adult_group_sale", "no 18+ talk in groupchat"),
 ]
 
 # blocklist categories that get a mute instead of a warn: category -> hours
-MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3}
+MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3}
 
 # Categories that are an immediate .delban (not .delwarn) plus a loud
 # admin alert, because bot action alone is not an adequate response to
@@ -132,7 +137,27 @@ async def log_to_admin(client, text):
         print(f"[ERROR] log_to_admin failed: {type(e).__name__}: {e}")
 
 
+# Second check for a paid-group advert: the sender's display name or
+# username shows adult-ad words, or they were already warned for an ad.
+# A name alone never triggers action. It only raises an ad from warn to mute.
+_NAME_ADULT_RE = re.compile(r"(?<![a-z])(18\+?|xxx|sex|sx|nude|nudes|leak|leaks|desi|hot|vc|all\s*types?|girls?|video\s*collections?|collections?|seller|sellers|sell|selling|group\s*swap|swap|swapping|exchange|vids?|videos?|rp|grp|groups?|links?)(?![a-z])", re.I)
+_AD_STRIKE_CATS = {"service_paid", "scam", "paid_group_ad", "adult_group_sale"}
+
+
+def _ad_escalates(message, user_id):
+    user = getattr(message, "from_user", None)
+    name = " ".join(x for x in (getattr(user, "first_name", None),
+                                getattr(user, "last_name", None),
+                                getattr(user, "username", None)) if x)
+    if _NAME_ADULT_RE.search(name):
+        return True
+    record = strikes.get_strikes(user_id)
+    return any(c in _AD_STRIKE_CATS for c in record.get("categories", {}))
+
+
 async def apply_blocklist_action(client, message, categories, user_id):
+    if "paid_group_ad" in categories and _ad_escalates(message, user_id):
+        categories = set(categories) | {"adult_group_sale"}
     reason = reason_for_categories(categories)
     is_severe = bool(categories & SEVERE_CATEGORIES)
     mute_cats = [c for c, _r in CATEGORY_REASONS if c in categories and c in MUTE_CATEGORIES]
@@ -293,9 +318,72 @@ _seen = {}
 _acted = 0
 
 
+# --- On-demand banned-list export -------------------------------------------
+# Send ".banlist" in Saved Messages (only this account can trigger it: it
+# matches outgoing messages only, and only in the private chat with yourself).
+# The bot writes banned members to a CSV, sends it to Saved Messages, and
+# deletes its local copy. The CSV holds personal details, so do not share it.
+BANLIST_CMDS = {".banlist", "/banlist"}
+BANLIST_FILE = "banned_members.csv"
+
+
+@app.on_message(filters.me & filters.private, group=-2)
+async def _banlist_command(client, message: Message):
+    if (message.text or "").strip().lower() not in BANLIST_CMDS:
+        return
+    me = await client.get_me()
+    if message.chat.id != me.id:
+        return  # Saved Messages only
+    import csv
+    path = os.path.join(config.DATA_DIR, BANLIST_FILE)
+    rows = []
+    try:
+        for chat_id in sorted(config.TARGET_CHAT_IDS):
+            async for m in client.get_chat_members(chat_id, filter=enums.ChatMembersFilter.BANNED):
+                u = m.user
+                rows.append({
+                    "chat_id": chat_id,
+                    "user_id": u.id if u else "",
+                    "username": (u.username or "") if u else "",
+                    "first_name": (u.first_name or "") if u else "",
+                    "last_name": (u.last_name or "") if u else "",
+                    "status": str(m.status),
+                    "joined_date": m.joined_date.isoformat() if m.joined_date else "",
+                })
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["chat_id", "user_id", "username", "first_name",
+                                              "last_name", "status", "joined_date"])
+            w.writeheader()
+            w.writerows(rows)
+        await client.send_document("me", path,
+                                   caption=f"Banned list: {len(rows)} rows. Private, do not share.")
+        print(f"[banlist] sent {len(rows)} rows", flush=True)
+    except Exception as e:
+        print(f"[ERROR] banlist: {type(e).__name__}: {e}", flush=True)
+        await message.reply_text(f"Banlist export failed: {type(e).__name__}. Check the logs.")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 @app.on_message(filters.group, group=-1)
 async def _count_seen(client, message: Message):
     _seen[message.chat.id] = _seen.get(message.chat.id, 0) + 1
+
+
+# Delete-only action for a message that QUOTES or WARNS about abusive words
+# written by someone else. The sender is not punished. The notice text must
+# not repeat the words or describe the content.
+# TODO: confirm the exact delete-only command Oreo Queen accepts before
+# enabling send_delete_only() anywhere. ".del" is a placeholder.
+DELETE_ONLY_CMD = ".del"
+DELETE_ONLY_REASON = "message removed for breaking the group rules, no action against the member"
+
+
+async def send_delete_only(message):
+    await send_cmd(message, f"{DELETE_ONLY_CMD} {DELETE_ONLY_REASON}")
 
 
 async def send_cmd(message, cmd_text):
