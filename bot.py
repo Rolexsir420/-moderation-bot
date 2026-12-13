@@ -76,10 +76,11 @@ CATEGORY_REASONS = [
     ("dm_request", "no dm"),
     ("paid_group_ad", "no scam/paid content"),
     ("adult_group_sale", "no 18+ talk in groupchat"),
+    ("service_offer", "no scam/paid content"),
 ]
 
 # blocklist categories that get a mute instead of a warn: category -> hours
-MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3}
+MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3, "service_offer": 3}
 
 # Categories that are an immediate .delban (not .delwarn) plus a loud
 # admin alert, because bot action alone is not an adequate response to
@@ -140,22 +141,45 @@ async def log_to_admin(client, text):
 # Second check for a paid-group advert: the sender's display name or
 # username shows adult-ad words, or they were already warned for an ad.
 # A name alone never triggers action. It only raises an ad from warn to mute.
-_NAME_ADULT_RE = re.compile(r"(?<![a-z])(18\+?|xxx|sex|sx|nude|nudes|leak|leaks|desi|hot|vc|all\s*types?|girls?|video\s*collections?|collections?|seller|sellers|sell|selling|group\s*swap|swap|swapping|exchange|vids?|videos?|rp|grp|groups?|links?)(?![a-z])", re.I)
+_NAME_GAME_RE = re.compile(r"(free\s*fire|\bff\b|bgmi|pubg|valorant|minecraft|gaming|\bgame\b|\bid\b)", re.I)
+_NAME_STRONG_RE = re.compile(r"(?<![a-z])(18\+?|xxx|sex|sx|nude|nudes|leaks?|desi|adult|all\s*types?|video\s*collections?|collections?|couple\s*swap|swap|swapping|seller|sellers|selling|sell)(?![a-z])", re.I)
 _AD_STRIKE_CATS = {"service_paid", "scam", "paid_group_ad", "adult_group_sale"}
 
 
-def _ad_escalates(message, user_id):
+def _sender_name(message):
     user = getattr(message, "from_user", None)
-    name = " ".join(x for x in (getattr(user, "first_name", None),
+    return " ".join(x for x in (getattr(user, "first_name", None),
                                 getattr(user, "last_name", None),
                                 getattr(user, "username", None)) if x)
-    if _NAME_ADULT_RE.search(name):
+
+
+def _strong_name(message):
+    """Adult/swap/collection/seller name. Game sellers ("FF seller id") never count."""
+    name = _sender_name(message)
+    if _NAME_GAME_RE.search(name):
+        return False
+    return bool(_NAME_STRONG_RE.search(name))
+
+
+def _ad_escalates(message, user_id):
+    if _strong_name(message):
         return True
     record = strikes.get_strikes(user_id)
     return any(c in _AD_STRIKE_CATS for c in record.get("categories", {}))
 
 
 async def apply_blocklist_action(client, message, categories, user_id):
+    service_only = set(categories) <= {"relationship_dating", "service_paid", "service_offer"}
+    if service_only and not _strong_name(message):
+        # "service available" from an ordinary name: do not guess intent,
+        # unless the message names a dating/adult word (housewife, aunty...)
+        text_words = set(re.findall(r"[a-z]+", ((message.text or "")).lower()))
+        if not (text_words & (blocklist._DATING_WHO | {"girl", "girls", "wife"})):
+            return
+    if "service_offer" in categories and not _strong_name(message):
+        categories = set(categories) - {"service_offer"}
+        if not categories:
+            return
     if "paid_group_ad" in categories and _ad_escalates(message, user_id):
         categories = set(categories) | {"adult_group_sale"}
     reason = reason_for_categories(categories)
@@ -376,14 +400,25 @@ async def _count_seen(client, message: Message):
 # Delete-only action for a message that QUOTES or WARNS about abusive words
 # written by someone else. The sender is not punished. The notice text must
 # not repeat the words or describe the content.
-# TODO: confirm the exact delete-only command Oreo Queen accepts before
-# enabling send_delete_only() anywhere. ".del" is a placeholder.
-DELETE_ONLY_CMD = ".del"
+DELETE_ONLY_CMD = ".del"  # confirmed: Oreo Queen accepts this
 DELETE_ONLY_REASON = "message removed for breaking the group rules, no action against the member"
 
 
 async def send_delete_only(message):
     await send_cmd(message, f"{DELETE_ONLY_CMD} {DELETE_ONLY_REASON}")
+
+
+# Manual trigger: reply to a message in the group with "!del" from your own
+# account. The bot sends the delete-only command in reply to that message.
+# Only the account that runs the bot can use it.
+@app.on_message(filters.me & filters.group, group=-3)
+async def _manual_delete_only(client, message: Message):
+    if (message.text or "").strip().lower() != "!del":
+        return
+    target = message.reply_to_message
+    if target is None:
+        return
+    await send_delete_only(target)
 
 
 async def send_cmd(message, cmd_text):
