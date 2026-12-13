@@ -826,6 +826,7 @@ _CHAT_NEXT = {"chat", "chatt", "chating", "chatting", "call", "video", "vc"}
 _DM_NEXT = {"p", "pm", "dm", "pvt", "dmmm", "pmmm"}
 _PAID_GROUP = {"group", "groups", "grp", "grps", "gp", "channel"}
 # words that make a paid-group advert an adult one ("All Types Groups", "18+")
+_OFFER_WORDS = {"service", "services", "available", "avl", "vc", "videocall", "paid", "rate", "price", "booking"}
 _ADULT_AD = {"18", "xxx", "sex", "sx", "nude", "nudes", "leak", "leaks", "desi",
              "girls", "girl", "aunty", "hot", "vc", "video", "videos"}
 
@@ -862,6 +863,9 @@ def scenario_hits(text):
         cats.add("sex_offer")
     if (tokset | pairs) & {"videocall"} and tokset & _BOY_GIRL:
         cats.add("sex_offer")
+
+    if len(tokset & _OFFER_WORDS) >= 2:
+        cats.add("service_offer")
 
     ages = {int(a) for a in _AGE_RE.findall(norm)}
     if any(18 <= a <= 60 for a in ages) and tokset & _BOY_GIRL and tokset & _DRESS_PLACE:
