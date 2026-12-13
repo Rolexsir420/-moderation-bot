@@ -541,6 +541,8 @@ def _csam_chunks(text):
     return joined
 
 _CP_SUFFIX = {"rp", "rape", "video", "videos", "vids", "vid", "link", "links", "seler", "group", "grup"}
+_CP_ASK = {"group", "grp", "groups", "grup", "link", "links", "video", "vids", "videos",
+           "any", "anyone", "want", "need", "venum", "venuma"}
 _CP_AD = {"rp", "rape", "colection", "collection", "vids", "videos", "vid", "link", "links", "grup",
           "available", "avl", "price", "paid", "telegram", "mega", "folder", "drive"}
 
@@ -551,6 +553,9 @@ def is_csam_spam(text):
     ch = _csam_chunks(_normalize_unicode(text))
     # "cp" (child abuse material) sold or shared: "seller ... c*p_r*p", "cp
     # all type group". Plain "cp" (copy-paste, cricket) never has these.
+    # asking for it: "any cp group?", "cp link venum"
+    if "cp" in ch and any(w in _CP_ASK for w in ch):
+        return True
     cp = [w for w in ch if w == "cp" or (w.startswith("cp") and w[2:] in _CP_SUFFIX)]
     if cp and (any(w.startswith(("sel", "sale")) or w in _CP_AD for w in ch)
                or any(w != "cp" for w in cp)):
@@ -811,6 +816,65 @@ def _split_terms(category, terms):
     return _TERM_CACHE[key]
 
 
+_AGE_RE = re.compile(r"(?<!\d)(\d{2})(?!\d)")
+_ADDED_RE = re.compile(r"add+e*d*")
+_BOY_GIRL = {"boy", "boys", "girl", "girls"}
+_DRESS_PLACE = {"dress", "dressless", "bathroom", "bathrom", "bathrum", "bedroom", "bed"}
+_SEX_CHAT = {"sxchat", "sexchat", "sxchating", "sexchating", "sxchatting", "sexchatting",
+             "sxchatt", "sexchatt"}
+_CHAT_NEXT = {"chat", "chatt", "chating", "chatting", "call", "video", "vc"}
+_DM_NEXT = {"p", "pm", "dm", "pvt", "dmmm", "pmmm"}
+_PAID_GROUP = {"group", "groups", "grp", "grps", "gp", "channel"}
+# words that make a paid-group advert an adult one ("All Types Groups", "18+")
+_ADULT_AD = {"18", "xxx", "sex", "sx", "nude", "nudes", "leak", "leaks", "desi",
+             "girls", "girl", "aunty", "hot", "vc", "video", "videos"}
+
+
+def scenario_hits(text):
+    """
+    Message shapes seen in the group that the word lists miss on their own:
+      sex_offer    - sex-chat / video-call offers, and an age + boy/girl +
+                     bathroom/dress line ("29 boy / bathroom la / no dress")
+      dm_request   - "Added p", "ammu p chat vange" (a private-chat ask)
+      paid_group_ad- fancy-font group advert with a price in rupees
+    """
+    cats = set()
+    if not text:
+        return cats
+    fancy = any(0x1D400 <= ord(c) <= 0x1D7FF for c in text)
+    norm = _normalize_unicode(text).lower()
+    toks = _WORD_RE.findall(norm)
+    tokset = set(toks)
+    pairs = {toks[i] + toks[i + 1] for i in range(len(toks) - 1)}
+
+    for i, w in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if w in _SEX_CHAT or (w in {"sx", "sex", "seggs"} and nxt in _CHAT_NEXT):
+            cats.add("sex_offer")
+        if _ADDED_RE.fullmatch(w) and nxt in _DM_NEXT:
+            cats.add("dm_request")
+        if w == "p" and nxt in {"chat", "chatt", "chating", "chatting"}:
+            cats.add("dm_request")
+
+    # "V C" split over lines, or "vc" written as one word
+    vc = "vc" in tokset or "vc" in pairs
+    if vc and tokset & _BOY_GIRL and tokset & {"available", "avl", "ready", "here"}:
+        cats.add("sex_offer")
+    if (tokset | pairs) & {"videocall"} and tokset & _BOY_GIRL:
+        cats.add("sex_offer")
+
+    ages = {int(a) for a in _AGE_RE.findall(norm)}
+    if any(18 <= a <= 60 for a in ages) and tokset & _BOY_GIRL and tokset & _DRESS_PLACE:
+        cats.add("sex_offer")
+
+    price = "\u20b9" in text or re.search(r"\brs\.?\s*\d", norm)
+    if fancy and price and tokset & _PAID_GROUP:
+        cats.add("paid_group_ad")
+        if tokset & _ADULT_AD or "all types" in norm or "all type" in norm:
+            cats.add("adult_group_sale")
+    return cats
+
+
 def check_text(text):
     """
     Returns (is_hit, categories) where categories is a set of category
@@ -824,6 +888,7 @@ def check_text(text):
     _dating = is_dating_pair(text) or is_pet_flirt(text)
     _sexgroup = is_sex_group(text)
     _context = is_context_hit(text)
+    _scenario = scenario_hits(text)
 
     text = _normalize_unicode(text)
     # "@" inside a word is an "a": "m@sturbate", "s@xy" (as "Vij@y" = Vijay)
@@ -879,4 +944,5 @@ def check_text(text):
     if _sexgroup:
         hit_categories.add("sexual")
     hit_categories |= _context
+    hit_categories |= _scenario
     return (len(hit_categories) > 0), hit_categories
