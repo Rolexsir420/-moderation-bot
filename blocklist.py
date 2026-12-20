@@ -702,7 +702,12 @@ def is_sex_group(text):
 
 # Words that are fine alone and only hit in a context (same idea as
 # is_dating_pair). Returns a set of categories.
-_CASTE_WORDS = {"jaathi", "jathi", "jaadhi", "jadhi", "jati", "jaati", "saathi", "sathi", "caste"}
+_CASTE_WORDS = {"jaathi", "jathi", "jaadhi", "jadhi", "jati", "jaati", "saathi", "sathi", "caste",
+                "kulam", "kulamum", "samugam", "samugum", "community", "subcaste", "sub-caste"}
+# official caste-classification abbreviations used in Tamil Nadu (SC/ST/MBC/
+# BC/BCM/DNC/OC) — neutral government terms, flagged only in combination
+# with an insult word, same gate as the full caste words above.
+_CASTE_ABBR_WORDS = {"sc", "st", "bc", "mbc", "obc", "bcm", "dnc", "oc", "fc", "mbcdnc"}
 _CASTE_INSULT = {"keel", "kezh", "kizh", "kilh", "kezhu", "low", "lower", "lowest", "thaazhntha",
                  "thazhntha", "thaalntha", "thalntha", "naaye", "naye", "nai", "naai", "kevalam",
                  "pariah", "inferior", "dog", "dogs", "scum", "kudi", "kedu", "payale", "payalae",
@@ -738,7 +743,7 @@ _GIF_TRADE = {"chat", "chating", "chatting", "play", "exchange", "exchang", "xch
               "need", "want", "have", "roleplay", "vc", "interested", "intrested", "girls", "girl",
               "aunty", "aunties", "anuty", "anutys", "trade", "share", "sharing", "swap", "dm",
               "pm", "inbox", "panalama", "pannalama", "panalam", "pannalam", "vaanga", "vanga",
-              "sex", "hot", "nude", "boy", "boys"}
+              "sex", "hot", "nude", "boy", "boys", "video", "videocall", "call", "mood"}
 
 
 def is_context_hit(text):
@@ -748,8 +753,89 @@ def is_context_hit(text):
     words = [w for w in words if w]
     ws = set(words)
     out = set()
+    # wife/gf-sharing sexual solicitation: "Unga pondati satisfy pannunga",
+    # "pondati ah oka yaru varinga", "pondati thodai katitu thoongura" —
+    # a wife/gf word together with an explicit sexual-act, exposure or
+    # satisfy/share word. Spelling folds for the common single/double-n
+    # variants ("sunni"/"suniya", "otha"/"ootha").
+    _wife = {"pondati", "pondaati", "pondatti", "pondathi", "pondatiya", "pondattiya",
+             "pondatiye", "wife", "gf", "girlfriend"}
+    if ws & _wife:
+        _explicit_act = any(
+            _fold(w).startswith(("sunn", "sunniy", "suniy", "jumn", "junn"))
+            or _fold(w) in ("ootha", "otha", "oka", "ooka", "panren", "pandren",
+                            "panitharen", "pannitharen", "uruvi", "thechi",
+                            "ammanama", "nude", "naked", "udamba")
+            or w.startswith(("satisfy", "vedaasai", "vedaaasai", "vedikai"))
+            for w in words
+        )
+        _exposure = ("thodai" in ws or "thodaiya" in ws) and any(
+            w.startswith(("kati", "katti", "kattu")) for w in words)
+        _show_offer = any(w.startswith(("katta", "kaatu", "kattu")) for w in words) and any(
+            w.startswith(("poring", "porang", "vang", "vaang")) for w in words)
+        # inviting others to talk (implicitly sexually) about someone's
+        # wife: "yen friend pondati pathi pesa varingala" (anyone want to
+        # come talk about my friend's wife?). Milder than the explicit
+        # cases above, so warn rather than mute.
+        _talk_invite = "pathi" in ws and any(w.startswith("pesa") for w in words) and any(
+            w.startswith(("varing", "varang", "vaanga", "vanga")) for w in words) and any(
+            w.startswith(("yaravathu", "yaaravathu", "yaru", "yaaru", "anyone", "any1")) for w in words)
+        if _explicit_act or _exposure or _show_offer or _talk_invite:
+            out.add("sexual")
+            out.add("relationship_dating")
+    # non-consensual sexual imagery: editing a REAL identified person's
+    # (wife/gf) photo into explicit/XXX content. Far more serious than
+    # ordinary 18+ chat — this is making sexual content of someone who
+    # never agreed to it.
+    if ws & _wife and any(w in ("photo", "photova", "photoa", "pic", "pics") for w in words) and any(
+            w in ("xxx", "video", "editing", "edit") for w in words):
+        out.add("ncii_request")
+    # explicit sexual solicitation that also names a child ("kolandha",
+    # "kulandha") as someone it's offered to/for — treat with the same
+    # severity as child-exploitation content, regardless of the rest of
+    # the sentence's wording.
+    if any(w.startswith(("kolandha", "kulandha", "kuzhandai", "kuzhanthai", "kulanthai"))
+           for w in words) and (_explicit_act_present := any(
+               _fold(w).startswith(("sunn", "suniy")) or _fold(w) in ("ootha", "otha", "oka", "ooka")
+               or w.startswith("satisfy") or "panni" in w and "tharen" in " ".join(words)
+               for w in words)):
+        out.add("severe_exploitation")
+    # caste abbreviation used as a filter on a sexual-role ad: "Any sc
+    # dominant boys" (sc/st/bc/mbc/obc + dominant/submissive + boy/girl).
+    _CASTE_ABBR = {"sc", "st", "bc", "mbc", "obc"}
+    if ws & _CASTE_ABBR and (ws & {"boy", "boys", "girl", "girls"}) and any(
+            w.startswith(("domin", "submis", "sub")) for w in words):
+        out.add("sexual")
+        out.add("caste_hate")
+    # caste used directly as a "wanted" filter for a person: "Any sc
+    # caste", "Any sc caste girls venum" — an opener word (any/anyone)
+    # or a want/need word together with a caste abbreviation and the
+    # word "caste" itself, objectifying/seeking someone by caste.
+    if ws & _CASTE_ABBR and "caste" in ws and (
+            ws & {"any", "anyone", "venum", "vena", "beku", "thevai", "need", "want"}):
+        out.add("caste_hate")
+
+    # a specific caste-community name used as what someone is "wanted"
+    # for: "Parachi venum" (asking for a Parachi/Paraiyar person) — the
+    # community name treated as a category of person to seek out, not a
+    # neutral mention of one's own or someone's caste.
+    _CASTE_NAMES = {"parachi", "paraichi", "paraachi", "parachiye", "paraichiye"}
+    if (ws & _CASTE_NAMES) and any(
+            w in ("venum", "vena", "beku", "thevai") for w in words):
+        out.add("caste_hate")
+        out.add("sexual")
+
+    # secret-relationship solicitation ad: "Any tamil girl aunty madurai
+    # secret relationship" — stray trailing letters as evasion ("Anyn
+    # tamiln girln auntyn maduraii secrettt relationshippp") are undone by
+    # stripping one trailing repeated-style letter and collapsing runs.
+    _degraded = {_collapse_runs(w[:-1] if w.endswith("n") and len(w) > 3 else w) for w in words}
+    if "secret" in _degraded and ("relationship" in _degraded or "relation" in _degraded) and (
+            _degraded & {"girl", "girls", "aunty", "boy", "boys", "tamil"}):
+        out.add("relationship_dating")
+
     # caste: "keel jaathi naaye" -> hate; "jaathi veri vendam" -> fine
-    if ws & _CASTE_WORDS or "keel" in ws:
+    if ws & _CASTE_WORDS or ws & _CASTE_ABBR_WORDS or "keel" in ws:
         insult = ws & _CASTE_INSULT or any(w.startswith(("naai", "naay", "naaig", "nayg", "thalthap",
                                                           "thazhthap", "thaazhthap")) for w in ws)
         if insult and not ws & _CASTE_AGAINST:
@@ -826,9 +912,16 @@ _CHAT_NEXT = {"chat", "chatt", "chating", "chatting", "call", "video", "vc"}
 _DM_NEXT = {"p", "pm", "dm", "pvt", "dmmm", "pmmm"}
 _PAID_GROUP = {"group", "groups", "grp", "grps", "gp", "channel"}
 # words that make a paid-group advert an adult one ("All Types Groups", "18+")
+_EXPLICIT_EXTRA = {"cock", "cocks", "cok", "kock"}
+_MEDIA_WORDS = {"video", "videos", "vdo", "vdos", "vid", "vids", "pic", "pics", "photo", "photos", "clip", "clips"}
+_VIDEO_WORDS = {"video", "videos", "vdo", "vdos", "vid", "vids", "clip", "clips"}
+_LEAK_WORDS = {"leak", "leaks", "leaked", "leakd"}
+_MEDIA_ASK = {"want", "wants", "venum", "venuma", "kidaikuma", "kidaikum", "share", "sharing",
+              "send", "irukka", "irruntha", "irunthaa", "irukuma", "thanga", "thaanga"}
 _OFFER_WORDS = {"service", "services", "available", "avl", "vc", "videocall", "paid", "rate", "price", "booking"}
 _ADULT_AD = {"18", "xxx", "sex", "sx", "nude", "nudes", "leak", "leaks", "desi",
              "girls", "girl", "aunty", "hot", "vc", "video", "videos"}
+_PRICE_WORDS = {"price", "prices", "rate", "rates", "cost"}
 
 
 def scenario_hits(text):
@@ -867,6 +960,29 @@ def scenario_hits(text):
     if len(tokset & _OFFER_WORDS) >= 2:
         cats.add("service_offer")
 
+    # bare explicit words the word lists miss on their own ("cock"); an offer
+    # ("any ... interested") is a mute, a bare mention is a warning
+    # size-offer, indirectly describing body size: "any f interested in
+    # 7inch?", "girl for 6 inch" — an inch/cm measurement together with a
+    # female/male shorthand and an interest/offer word
+    if re.search(r"\b\d{1,2}\s*(inch|inches|in|cm)\b", norm) and (tokset & {"f", "female", "girl", "girls", "m", "male", "boy", "boys"}):
+        if tokset & {"any", "anyone", "interested", "want", "wants", "need", "available", "avl"}:
+            cats.add("sex_offer")
+
+    _ex = {_collapse_runs(t) for t in toks}
+    if _ex & _EXPLICIT_EXTRA:
+        if _ex & {"any", "anyone", "interested", "want", "wants", "need", "looking"}:
+            cats.add("sex_offer")
+        else:
+            cats.add("sexual")
+
+    # media: "leaked vdo", "anyone want videosssssss", "irruntha thanga"
+    ctoks = {_collapse_runs(t) for t in toks}
+    if ctoks & _LEAK_WORDS and ctoks & _MEDIA_WORDS:
+        cats.add("leaked_media")
+    if ctoks & _VIDEO_WORDS and ctoks & _MEDIA_ASK and not ({"call", "calls"} & set(toks)):
+        cats.add("media_offer")
+
     ages = {int(a) for a in _AGE_RE.findall(norm)}
     if any(18 <= a <= 60 for a in ages) and tokset & _BOY_GIRL and tokset & _DRESS_PLACE:
         cats.add("sex_offer")
@@ -874,6 +990,13 @@ def scenario_hits(text):
     price = "\u20b9" in text or re.search(r"\brs\.?\s*\d", norm)
     if fancy and price and tokset & _PAID_GROUP:
         cats.add("paid_group_ad")
+        if tokset & _ADULT_AD or "all types" in norm or "all type" in norm:
+            cats.add("adult_group_sale")
+
+    # fancy-font ad selling video/photo content by price, with no rupee sign
+    # and no "group" word ("𝐋𝐎𝐖 𝐏𝐑𝐈𝐂𝐄 𝐁𝐄𝐒𝐓 𝐕𝐈𝐃𝐄𝐎")
+    if fancy and tokset & _PRICE_WORDS and (tokset & _VIDEO_WORDS or tokset & _MEDIA_WORDS):
+        cats.add("media_offer")
         if tokset & _ADULT_AD or "all types" in norm or "all type" in norm:
             cats.add("adult_group_sale")
     return cats
