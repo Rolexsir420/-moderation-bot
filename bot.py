@@ -61,6 +61,7 @@ weights = load_weights()
 # listed here only so reason_for_categories() has text for it too.
 CATEGORY_REASONS = [
     ("severe_exploitation", "severe - exploitation content"),
+    ("ncii_request", "severe - non-consensual sexual content request"),
     ("tamil_abusive", "no badwords"),
     ("tamil_sexual_slang", "no badwords"),
     ("sexual", "no 18+ talk in groupchat"),
@@ -77,10 +78,12 @@ CATEGORY_REASONS = [
     ("paid_group_ad", "no scam/paid content"),
     ("adult_group_sale", "no 18+ talk in groupchat"),
     ("service_offer", "no scam/paid content"),
+    ("leaked_media", "no 18+ talk in groupchat"),
+    ("media_offer", "no 18+ talk in groupchat"),
 ]
 
 # blocklist categories that get a mute instead of a warn: category -> hours
-MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3, "service_offer": 3}
+MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3, "service_offer": 3, "leaked_media": 3}
 
 # Categories that are an immediate .delban (not .delwarn) plus a loud
 # admin alert, because bot action alone is not an adequate response to
@@ -88,7 +91,7 @@ MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3,
 # needs to see this immediately and report the account to Telegram (and,
 # depending on content, to local cybercrime authorities) on top of
 # whatever the in-group bot does.
-SEVERE_CATEGORIES = {"severe_exploitation"}
+SEVERE_CATEGORIES = {"severe_exploitation", "ncii_request"}
 
 # Anchors that are a DM ask even as a bare one-word reply ("add", "dm",
 # "pm", "pvt" replying to "hi"). Deliberately NOT here: "message", "personal",
@@ -180,6 +183,8 @@ async def apply_blocklist_action(client, message, categories, user_id):
         categories = set(categories) - {"service_offer"}
         if not categories:
             return
+    if "media_offer" in categories and _strong_name(message):
+        categories = set(categories) | {"leaked_media"}  # strong name + media ask = mute
     if "paid_group_ad" in categories and _ad_escalates(message, user_id):
         categories = set(categories) | {"adult_group_sale"}
     reason = reason_for_categories(categories)
@@ -199,16 +204,20 @@ async def apply_blocklist_action(client, message, categories, user_id):
     new_count = strikes.add_strike(user_id, category=next(iter(categories)))
 
     if is_severe:
+        if "ncii_request" in categories and "severe_exploitation" not in categories:
+            kind = "a request to create non-consensual sexual content of a real, named person (e.g. a wife/girlfriend)"
+            report_line = "(message > Report > something else, describing it as non-consensual intimate imagery)"
+        else:
+            kind = "possible child sexual abuse solicitation/exploitation content"
+            report_line = "(message > Report > Child Abuse, or t.me/notoscam / the in-app Report button)"
         await log_to_admin(
             client,
-            "⚠️⚠️ URGENT — possible child sexual abuse "
-            "solicitation/exploitation content detected and banned "
+            f"⚠️⚠️ URGENT — {kind} detected and banned "
             f"automatically. user={user_id} chat={message.chat.id} "
             f"msg_id={message.id} categories={sorted(categories)}.\n"
             "Bot action (.delban) is NOT sufficient on its own for this: "
-            "please also report this account to Telegram directly "
-            "(message > Report > Child Abuse, or t.me/notoscam / the in-app "
-            "Report button) and, if you believe this reflects a real "
+            f"please also report this account to Telegram directly {report_line} "
+            "and, if you believe this reflects a real "
             "situation rather than just chat talk, consider reporting to "
             "local cybercrime authorities (in India: cybercrime.gov.in or "
             "dial 1930). Please review the original message yourself before "
