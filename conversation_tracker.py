@@ -148,6 +148,61 @@ def get_record(chat_id, msg_id):
     return None
 
 
+def get_reply_chain_texts(chat_id, first_reply_to_id, exclude_msg_id=None, max_depth=3,
+                           within_seconds=None):
+    """
+    Walk UP a reply chain starting at first_reply_to_id (the immediate
+    parent's msg_id — pass message.reply_to_message_id), through our own
+    short-term history only — no Telegram calls, so this never adds
+    latency or rate-limit risk in a busy group. Returns up to max_depth
+    ancestor texts, nearest first (immediate parent, then grandparent,
+    ...; the immediate parent itself may already be fetched elsewhere via
+    get_parent_text, which also tries Telegram as a fallback — this is
+    only for the DEEPER levels that helper can't reach, since only the
+    direct parent is ever attached to the message object or worth an API
+    call).
+
+    This only ever follows REAL reply links (whatever each message in
+    the chain actually tapped "Reply" to) — never a nearby or random
+    message from some other, unrelated user, the way the recent-chat
+    rescue does. But a reply chain alone has no time limit of its own
+    (someone could reply to a months-old message, and it would still be
+    "real"), so it's ALSO capped to within_seconds (default
+    config.CONTEXT_WINDOW_SECONDS, the same short window find_instigator
+    uses) measured from now, so a stale old message that happens to sit
+    at the top of today's reply chain can't supply context either.
+    Stops as soon as either limit is hit, or an ancestor isn't in our
+    window (aged out of the fixed-size buffer, or this chain wasn't all
+    recorded here).
+
+    Used only to find context that EXPLAINS a later message's anchor word
+    (see trainer.parent_explains) — never to escalate a score, same rule
+    as every other rescue helper in this module.
+    """
+    buf = history.get(chat_id)
+    if not buf or not first_reply_to_id:
+        return []
+    if within_seconds is None:
+        within_seconds = config.CONTEXT_WINDOW_SECONDS
+    now = time.time()
+    by_id = {m["msg_id"]: m for m in buf}
+    out = []
+    rid = first_reply_to_id
+    seen = {exclude_msg_id} if exclude_msg_id is not None else set()
+    while rid and len(out) < max_depth:
+        if rid in seen:
+            break  # guard against any accidental cycle
+        seen.add(rid)
+        m = by_id.get(rid)
+        if m is None:
+            break
+        if now - m["ts"] > within_seconds:
+            break  # this ancestor (and anything further back) is too old
+        out.append(m["text"])
+        rid = m.get("reply_to_id")
+    return out
+
+
 def get_recent_texts(chat_id, user_id, exclude_msg_id=None, n=3):
     """
     Returns up to n of this sender's own most recent message texts in
