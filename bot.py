@@ -51,7 +51,8 @@ from predict import classify, load_weights
 from trainer import (is_direct_ask, parent_explains, is_cant_complaint,
                      context_is_about_messages, mentions_someones_message, is_refusal,
                      is_strong_ask, is_asking_around, person_anchor_without_ask, is_moderation_talk, asks_for_me, innocent_reading,
-                     only_add_ask, is_join_invite, scolds_asker)
+                     only_add_ask, is_join_invite, scolds_asker, whole_message_disguised_anchor,
+                     reconstruct_letter_spelled_anchor)
 
 weights = load_weights()
 
@@ -83,7 +84,7 @@ CATEGORY_REASONS = [
 ]
 
 # blocklist categories that get a mute instead of a warn: category -> hours
-MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3, "service_offer": 3, "leaked_media": 3}
+MUTE_CATEGORIES = {"fake_id_accusation": 3, "group_exchange": 3, "sex_offer": 3, "dm_request": 3, "adult_group_sale": 3, "service_offer": 3, "leaked_media": 3, "scam": 3}
 
 # Categories that are an immediate .delban (not .delwarn) plus a loud
 # admin alert, because bot action alone is not an adequate response to
@@ -172,7 +173,15 @@ def _ad_escalates(message, user_id):
 
 
 async def apply_blocklist_action(client, message, categories, user_id):
-    service_only = set(categories) <= {"relationship_dating", "service_paid", "service_offer"}
+    # "service"/"available" alone are genuinely ambiguous ("bike service
+    # available", "I'm available tonight") — don't guess intent from an
+    # ordinary name unless a dating/adult word is also present. But
+    # relationship_dating never fires on an ambiguous word like that: every
+    # way it's set (fwb, hookup, "married woman", a secret-relationship ad,
+    # "real meet", is_dating_pair/is_pet_flirt) is already an explicit,
+    # unambiguous dating/sexual-intent phrase, so it's excluded from this
+    # ordinary-name gate.
+    service_only = set(categories) <= {"service_paid", "service_offer"}
     if service_only and not _strong_name(message):
         # "service available" from an ordinary name: do not guess intent,
         # unless the message names a dating/adult word (housewife, aunty...)
@@ -322,7 +331,20 @@ async def try_reply_context_rescue(client, message, text, original_total):
         # meaning (a game/team/list/ticket), so the reply is answering it.
         return True, parent_text
 
-    combined_text = parent_text + " " + text
+    # The direct parent alone didn't explain it — but the topic may have
+    # been set further back in the thread ("Match ticket list" <- "Name
+    # add pannunga" <- "Enaku add pannu" — a 2-deep reply chain where
+    # only the grandparent actually names the topic). Walk up past the
+    # direct parent through our own short-term history (no extra Telegram
+    # calls) and check each ancestor the same, strict, meaning-based way.
+    ancestors = conversation_tracker.get_reply_chain_texts(
+        message.chat.id, message.reply_to_message_id, exclude_msg_id=message.id,
+    )
+    for ancestor_text in ancestors[1:]:  # [0] is the direct parent, already checked above
+        if ancestor_text and parent_explains(ancestor_text, text):
+            return True, parent_text
+
+    combined_text = " ".join([t for t in ancestors if t] + [text]) if ancestors else parent_text + " " + text
     _combined_label, combined_total, _combined_hits = classify(combined_text, weights)
     if not _combined_hits:
         # every DM word got switched off by a meaning rule because of the
@@ -692,6 +714,22 @@ async def moderate(client, message: Message, is_edit=False):
 
     # --- 2. learned classifier for DM-solicitation intent ---
     label, total, hits = classify(text, weights)
+    if not hits:
+        # a bare anchor word spread across space-separated pieces
+        # ("A... D" meaning "add") that the tokenizer can't reassemble
+        # on its own — reclassify as if the plain word had been typed,
+        # so it goes through the exact same reply-rescue / bare-anchor
+        # pipeline as a plain "add" message.
+        _disguised = whole_message_disguised_anchor(text)
+        if _disguised:
+            label, total, hits = classify(_disguised, weights)
+        else:
+            # same idea, but the letter-spelled anchor is embedded in a
+            # longer sentence with a do/ask verb right after it
+            # ("A d panraiya" = "add pannuraiya?"), not the whole message.
+            _rebuilt = reconstruct_letter_spelled_anchor(text)
+            if _rebuilt:
+                label, total, hits = classify(_rebuilt, weights)
     if person_anchor_without_ask(text, {a for a, _f, _w in hits}):
         # "Akka vaanga", "Hii akka", "Akka one help": just chat
         label, total, hits = "uncertain", 0.0, []
@@ -747,11 +785,18 @@ async def moderate(client, message: Message, is_edit=False):
                 reason = "borderline_reply_rescued"
             else:
                 recent_texts = conversation_tracker.get_recent_texts(
-                    message.chat.id, user_id, exclude_msg_id=message.id,
+                    message.chat.id, user_id, exclude_msg_id=message.id, n=6,
                 )
                 # sender-history rescue only ever softens toward safe,
                 # never escalates — so just check if any of their own
                 # recent messages combined with this one reads as safe.
+                # Widened from the last 3 to the last 6: a longer ongoing
+                # conversation (tickets, a game, a list) should still
+                # explain a later ambiguous anchor word even if a few
+                # other lines came between. parent_explains() is the same
+                # strict, meaning-based check either way, so this only
+                # adds more chances to find real context — it can never
+                # make the check MORE permissive per message.
                 rescued_by_history = False
                 for prior_text in recent_texts:
                     combined = prior_text + " " + text
