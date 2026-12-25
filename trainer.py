@@ -106,6 +106,76 @@ for _a in ANCHORS:
         _COLLAPSED_ANCHORS[_ca] = _a
 
 
+def whole_message_disguised_anchor(text):
+    """
+    A short message can disguise a bare anchor word (e.g. "add") by
+    spreading its letters across pieces a space separates ("A... D",
+    "A . D") rather than pieces only inner punctuation separates
+    ("A..dd.."), which the ordinary tokenizer already reassembles on its
+    own (merge_split_anchors). Catching the space-separated variant too
+    closes that gap.
+
+    Scoped tightly to SHORT whole messages only (the entire message, once
+    every non-letter character is stripped, must collapse to 6 letters or
+    fewer) so a real sentence that happens to contain initials ("A. D. is
+    my favorite teacher") is never touched — only a message that is
+    nothing BUT the disguised word.
+    """
+    if not text or len(text) > 20:
+        return None
+    letters = re.sub(r"[^a-zA-Z]", "", text).lower()
+    if not letters or len(letters) > 6:
+        return None
+    return _COLLAPSED_ANCHORS.get(collapse_runs(letters))
+
+
+def reconstruct_letter_spelled_anchor(text):
+    """
+    "A d panraiya" (are you doing 'add'?), "A d pannuraiya" — a short
+    anchor word spelled out letter-by-letter across SPACE-separated
+    pieces ("A", "d"), with no inner punctuation (that case is already
+    reassembled by merge_split_anchors), embedded in a longer sentence
+    (so whole_message_disguised_anchor's whole-message-only scope can't
+    catch it either — this message has a whole extra word, "panraiya").
+
+    Unlike whole_message_disguised_anchor, this isn't scoped by overall
+    message length, so it needs its own, different safety condition to
+    avoid "A. D. is my favorite teacher" (real initials, no mention of
+    doing anything): it only fires when the very next word is a
+    "pannu"/"podu"-style do/ask verb stem, i.e. the message is
+    unmistakably asking about doing the anchor action, not just
+    mentioning two letters.
+
+    Returns reconstructed text with the letters replaced by the full
+    anchor word (keeping the rest of the sentence, so the classifier
+    still sees any surrounding context), or None if it doesn't apply.
+    """
+    if not text:
+        return None
+    toks = tokenize(text)
+    _VERB_STEMS = ("pan", "pand", "pand", "podu", "pod", "podr", "vei", "veiy")
+    i, n = 0, len(toks)
+    while i < n:
+        for anchor in ANCHORS:
+            collapsed_anchor = collapse_runs(anchor)
+            if collapsed_anchor == anchor:
+                continue  # no letter to drop, nothing for this to catch
+            L = len(collapsed_anchor)
+            if L < 2 or i + L > n:
+                continue
+            candidate = toks[i:i + L]
+            if not (all(len(t) == 1 for t in candidate) and "".join(candidate) == collapsed_anchor):
+                continue
+            if i + L >= n:
+                continue
+            nxt = toks[i + L]
+            if nxt.startswith(_VERB_STEMS):
+                rebuilt = toks[:i] + [anchor] + toks[i + L:]
+                return " ".join(rebuilt)
+        i += 1
+    return None
+
+
 _ZERO_WIDTH_RE = re.compile(
     "[​-‏‪-‮﻿⁠-⁤­]"
 )
@@ -250,7 +320,11 @@ def tokenize(text):
         if not pieces:
             continue
         if len(pieces) == 1 or any(len(p) == 1 for p in pieces):
-            tokens.append("".join(pieces))
+            # a single-letter piece means the word was deliberately broken
+            # apart by punctuation ("A'd\"d" -> a / d / d); strip any
+            # apostrophe left in the pieces too when reassembling it, so
+            # the evasion doesn't survive inside the rejoined token.
+            tokens.append("".join(pieces).replace("'", ""))
         else:
             tokens.extend(pieces)
     return read_like_human(tokens)
@@ -832,6 +906,26 @@ def is_refusal(text):
         for _i, _t in enumerate(_rd):
             if _anchor_base(_t) and any(w in _DESCRIBE_AFTER for w in _rd[_i + 1:_i + 3]):
                 return True
+    # Rhetorical complaint about OTHERS dm-ing, not a request of its own:
+    # "Aambalaikku Aambala yethukku da D(m) pandringa" (why are you all
+    # dm-ing each other). A why-word anywhere, the dm word not "dm me",
+    # and no real request verb in the message.
+    _why = {collapse_runs(w) for w in
+            ("yen", "yenda", "enda", "why", "ethuku", "ethukku", "edhuku", "yethuku")}
+    _asks2 = any(canonical(t) in _REQUEST_VERBS or tag_of(canonical(t)) == "REQUEST" for t in _rd)
+    if not _dm_me and not _asks2 and any(_anchor_base(t) for t in _rd) and any(w in _why for w in _rd):
+        return True
+
+    # Asking whether a past DM already happened, not requesting one:
+    # "Dm panniyo" (did you dm?), "Pannitiya" — a past-tense "did you"
+    # question suffix right after the dm word, with no self-target.
+    _PAST_Q = {collapse_runs(w) for w in (
+        "panniyo", "paniyo", "pannuyo", "panuyo", "pannitiya", "pannachiya", "pannitiyaa",
+        "pannuteengala", "pannitingala", "panreengala", "pannreengala")}
+    for j, t in enumerate(_rd[:-1]):
+        if _anchor_base(t) and _rd[j + 1] in _PAST_Q:
+            return True
+
     # "personal ah pesa mudiyathu", "dm panna mudiyathu" = can't/won't = no.
     # Checked on the raw words: the spelling list folds "mudiyathu" into
     # "mudiyala" ("couldn't"), which needs the conversation check instead.
