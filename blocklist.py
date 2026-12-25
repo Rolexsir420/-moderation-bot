@@ -585,8 +585,13 @@ _DATING_OFFER = {"available", "availabe", "avaliable", "avl", "ping", "dm", "pm"
                  "here", "irukingla", "irukinga", "irukeengala", "irukaanga", "iruka", "irukanga",
                  "iruke", "irukehalq", "irukeengala", "irukingala", "any", "anyone", "night", "real"}
 
-_AVAILABLE_SERVICE = {"realmeet", "meet", "meetup", "vc", "videocall", "massage", "service", "services",
-                      "paid", "price", "genuine", "night", "nightchat", "fullbody", "escort"}
+_AVAILABLE_SERVICE = {"realmeet", "meet", "meetup", "vc", "videocall", "massage",
+                      "genuine", "night", "nightchat", "fullbody", "escort"}
+# "service"/"services"/"paid"/"price" are deliberately NOT here: they are
+# ambiguous alone ("bike service available", "service available" could be
+# anything), unlike "massage"/"escort"/"realmeet" which are not. The
+# ambiguous ones are handled separately as service_paid/service_offer,
+# gated behind a strong name in apply_blocklist_action (bot.py).
 
 _WIFE_AD = {"swap", "swapping", "swaping", "share", "sharing", "exchange", "available", "avl",
             "dm", "pm", "inbox", "ib", "ping", "meet", "realmeet", "cuckold", "cuck", "service",
@@ -730,7 +735,12 @@ _SLAVE_AD = {"boy", "boys", "girl", "girls", "any", "anyone", "want", "wanted", 
              "dm", "pm", "inbox", "master", "mistres", "maam", "madam", "queen", "goddess", "task", "tasks",
              "vc", "ponunga", "ponuga", "ponu", "aunty", "aunties", "female", "females", "lady", "ladies",
              "intrested", "interested", "seiren", "sonalum", "obey", "serve", "service", "feet", "foot",
-             "humiliation", "punish", "punishment", "btm", "bottom", "top", "role", "roleplay", "cuck"}
+             "humiliation", "punish", "punishment", "btm", "bottom", "top", "role", "roleplay", "cuck",
+             # Tamil "is anyone here" local-solicitation phrasing:
+             # "yarum irukengala" ("is anyone there"), often with a city
+             # name attached — "slave madurai yarum irukengala"
+             "yarum", "yaarum", "irukengala", "irukeengala", "irukeenga", "irukanga",
+             "irukkeengala", "irukkengala"}
 _SLAVE_WORK = {"ofice", "company", "job", "boss", "mari", "mathiri", "madhiri", "scene", "movie", "padam",
                "history", "slavery", "british", "kings", "king", "trade", "freedom", "sudhanthiram",
                "suthanthiram", "exam", "study", "kaasu", "panam"}
@@ -783,6 +793,22 @@ def is_context_hit(text):
         if _explicit_act or _exposure or _show_offer or _talk_invite:
             out.add("sexual")
             out.add("relationship_dating")
+    # body-part fetish question: "Navel pidkuuma?" ("do you like navel?").
+    # A bare personal-interest question about a sexualized body part.
+    _navel = {"navel", "naval"}
+    if ws & _navel and any(
+            _collapse_runs(_fold(w)).startswith("pid") and "kum" in _collapse_runs(_fold(w))
+            for w in words):
+        out.add("sexual")
+    # cam-site/stripchat model recruiting a "work partner" for paid couple
+    # shows ("naa oru stripchat model... couple show... salary 20000
+    # fixed") — active recruitment into paid adult content production,
+    # not just 18+ chat talk.
+    _CAM_SITE = {"stripchat", "chaturbate", "onlyfans", "camshow", "camgirl", "camboy", "webcam"}
+    _CAM_RECRUIT = {"salary", "salery", "fixed", "monthly", "work", "job", "pannalaama",
+                     "pannalama", "senthu", "partner"}
+    if (ws & _CAM_SITE or ("couple" in ws and "show" in ws)) and ws & _CAM_RECRUIT:
+        out.add("adult_group_sale")
     # non-consensual sexual imagery: editing a REAL identified person's
     # (wife/gf) photo into explicit/XXX content. Far more serious than
     # ordinary 18+ chat — this is making sexual content of someone who
@@ -834,6 +860,19 @@ def is_context_hit(text):
             _degraded & {"girl", "girls", "aunty", "boy", "boys", "tamil"}):
         out.add("relationship_dating")
 
+    # "no strings attached" = casual/unprotected physical intent when it
+    # co-occurs with dating-solicitation words ("partner", "looking for",
+    # "dm me", "single") — e.g. "I m looking for a partner No strings
+    # attached. D mmn me now". Bare "no strings attached" alone (a gift,
+    # a balloon, a job offer with no commitment) stays clean.
+    _nsa_match = re.search(r"\bno\s*strings?\s*attached\b", " ".join(words))
+    _dm_word = {"d", "dm", "dmm", "dmmn", "mmn", "dmme", "msg", "inbox", "ib"}
+    if _nsa_match and (ws & {"partner", "partners", "single", "singles", "girl",
+                              "girls", "boy", "boys", "fwb", "hookup"}
+                        or ("me" in ws and ws & _dm_word)
+                        or ("looking" in ws and "for" in ws)):
+        out.add("relationship_dating")
+
     # caste: "keel jaathi naaye" -> hate; "jaathi veri vendam" -> fine
     if ws & _CASTE_WORDS or ws & _CASTE_ABBR_WORDS or "keel" in ws:
         insult = ws & _CASTE_INSULT or any(w.startswith(("naai", "naay", "naaig", "nayg", "thalthap",
@@ -882,10 +921,20 @@ def is_context_hit(text):
     # "gays" next to an 18+ word: "gays only chat", "gays dm"
     if ("gays" in ws or "gayz" in ws) and ws & _GAYS_18:
         out.add("gender_orientation")
-    # paid/service ad: "paid service available", "service venumo dm"
-    if ws & {"paid", "service", "services"}:
-        if len(ws & _PAID_AD - {"paid", "service"}) >= 1 and (
-                "paid" in ws and "service" in ws or ws & (_PAID_AD - {"paid", "service", "price", "rate", "real"})):
+    # paid/service ad: "paid service available", "service venumo dm" — a
+    # bare descriptor word alone ("paid girl", "paid aunty") is NOT enough;
+    # "Bro paid girl ya avanga" (asking/gossiping whether someone IS a
+    # paid girl) is not an ad. Needs an actual solicitation/contact word.
+    _PAID_AD_ACTION = {"available", "avl", "dm", "pm", "msg", "inbox", "ib", "call", "vc",
+                        "meet", "realmeet", "venumo", "venuma", "contact", "book", "demo"}
+    # ordinary non-sexual "service" ("bike service paid yesterday", "ac
+    # service", "car service center") — the comment on this category has
+    # always called these out as meant to stay clean.
+    _ORDINARY_SERVICE = {"bike", "vehicle", "car", "scooter", "phone", "mobile", "laptop",
+                          "repair", "center", "centre", "workshop", "garage", "ac", "mechanic",
+                          "bill", "review"}
+    if ws & {"paid", "service", "services"} and not (ws & _ORDINARY_SERVICE):
+        if ("paid" in ws and "service" in ws) or (ws & _PAID_AD_ACTION):
             out.add("service_paid")
     return out
 
@@ -912,7 +961,11 @@ _CHAT_NEXT = {"chat", "chatt", "chating", "chatting", "call", "video", "vc"}
 _DM_NEXT = {"p", "pm", "dm", "pvt", "dmmm", "pmmm"}
 _PAID_GROUP = {"group", "groups", "grp", "grps", "gp", "channel"}
 # words that make a paid-group advert an adult one ("All Types Groups", "18+")
-_EXPLICIT_EXTRA = {"cock", "cocks", "cok", "kock"}
+_EXPLICIT_EXTRA = {"cock", "cocks", "kock"}
+# "cok" deliberately excluded: collapse_runs("cook") == "cok" ("oo" -> "o"),
+# so the ordinary word "cook" ("Cook panniyacha" = "did you cook?") was
+# being matched as this explicit word. "cock"/"cocks"/"kock" alone already
+# catch the real spellings without that collision.
 _MEDIA_WORDS = {"video", "videos", "vdo", "vdos", "vid", "vids", "pic", "pics", "photo", "photos", "clip", "clips"}
 _VIDEO_WORDS = {"video", "videos", "vdo", "vdos", "vid", "vids", "clip", "clips"}
 _LEAK_WORDS = {"leak", "leaks", "leaked", "leakd"}
@@ -957,7 +1010,12 @@ def scenario_hits(text):
     if (tokset | pairs) & {"videocall"} and tokset & _BOY_GIRL:
         cats.add("sex_offer")
 
-    if len(tokset & _OFFER_WORDS) >= 2:
+    # ordinary non-sexual "service" ("bike service paid yesterday") —
+    # same guard as the service_paid rule in is_context_hit.
+    _ORDINARY_SERVICE_CTX = {"bike", "vehicle", "car", "scooter", "phone", "mobile", "laptop",
+                             "repair", "center", "centre", "workshop", "garage", "ac", "mechanic",
+                             "bill", "review"}
+    if len(tokset & _OFFER_WORDS) >= 2 and not (tokset & _ORDINARY_SERVICE_CTX):
         cats.add("service_offer")
 
     # bare explicit words the word lists miss on their own ("cock"); an offer
@@ -999,6 +1057,41 @@ def scenario_hits(text):
         cats.add("media_offer")
         if tokset & _ADULT_AD or "all types" in norm or "all type" in norm:
             cats.add("adult_group_sale")
+
+    # investment/trading "multiplier" scam: a list of rupee amounts each
+    # paired with a much bigger payout ("1,000rs to earn 13,700rs", "₹2,000
+    # to earn ₹21,000") — the repeated amount->bigger-amount pairing (2+
+    # times) is the actual scam shape; it's what tells this apart from any
+    # ordinary rupee-amount mention. Usually also has "invest"/"trading"/
+    # "profit"/"bonus"/"join now" language, but the repeated pairing alone
+    # is already specific enough on its own.
+    _invest_pairs = len(re.findall(
+        r"[₹]?\s*[\d,]{3,}\s*(?:rs\.?)?\s*(?:to\s*earn|->|to\s*get|earn)\s*[₹]?\s*[\d,]{3,}\s*(?:rs\.?)?",
+        norm))
+    if _invest_pairs >= 2:
+        cats.add("scam")
+    elif _invest_pairs >= 1 and (tokset & {"invest", "investing", "investment", "trading", "trade",
+                                            "profit", "profits", "bonus", "nifty"}):
+        cats.add("scam")
+
+    # mule/money-laundering bank-account recruitment ad: a list of named
+    # banks (2+) together with the specific recruitment vocabulary this
+    # scam uses ("otp", "cms", "f2f work", "commission", "bulk payment",
+    # "no upper limit", "daily transaction volume") — ordinary banking
+    # chat ("I have an HDFC account", "which bank is best") never hits
+    # this combination of 2+ bank names AND a recruitment term together.
+    _bank_names = {"hdfc", "federal", "central", "utkarsh", "yes", "bandhan", "deutsche",
+                   "standard", "cub", "kotak", "utk", "boi", "rbl", "au", "kvb", "jana",
+                   "cbi", "icici", "indsuind", "indusind", "axis", "sbm", "sbi", "pnb",
+                   "idfc", "idbi", "canara", "union", "indian"}
+    _mule_recruit = {"otp", "cms", "commission", "f2f", "mule", "bulk", "corporate",
+                     "batch", "upperlimit"}
+    if len(tokset & _bank_names) >= 2 and (
+            tokset & _mule_recruit
+            or "no upper limit" in norm or "upper limit" in norm
+            or "f2f work" in norm or "bulk payment" in norm
+            or "daily transaction" in norm):
+        cats.add("scam")
     return cats
 
 
@@ -1072,4 +1165,24 @@ def check_text(text):
         hit_categories.add("sexual")
     hit_categories |= _context
     hit_categories |= _scenario
+
+    # "fake id nu nenaikuringala" = "(so) you think it's a fake id?" is a
+    # question about whether something IS fake, not calling a member a
+    # fake id ("Nee fake id", "Unga fake accnt da") — only the latter is
+    # the group-rule violation this category is for.
+    if "fake_id_accusation" in hit_categories:
+        _think_stems = ("nenaik", "ninaik", "nenach", "ninach")
+        if any(tok.startswith(s) for tok in tokens for s in _think_stems):
+            hit_categories.discard("fake_id_accusation")
+
+    # "chink chal" is a misspelling of Tamil "chikkal" (சிக்கல், meaning
+    # "problem/trouble" — "company la chink chal aaidichu" = "there's a
+    # problem at the company"), not the English ethnic slur "chink". Only
+    # exempt it when "chal" is right there alongside it, so "chink" used
+    # alone as the actual slur elsewhere is unaffected.
+    if "caste_hate" in hit_categories:
+        toks_set = set(tokens)
+        if ({"chink", "chinc", "chinky", "chinks"} & toks_set) and "chal" in toks_set:
+            hit_categories.discard("caste_hate")
+
     return (len(hit_categories) > 0), hit_categories
