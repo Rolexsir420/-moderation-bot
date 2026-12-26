@@ -95,6 +95,8 @@ CATEGORIES = {
         "gay",
         # restored: removed by mistake in the 04-Oct update
         "aravaani", "bisexual", "lesbians", "transgender",
+        # same policy as bare "trans": these are one token, "trans" alone isn't
+        "transgirl", "transboy", "trans girl", "trans boy", "transgirls", "transboys",
     },
     "tamil_abusive": {
         "punda", "pundai", "koothi", "koodhi", "oombu", "oombi", "mayiru",
@@ -1044,6 +1046,26 @@ def scenario_hits(text):
     ages = {int(a) for a in _AGE_RE.findall(norm)}
     if any(18 <= a <= 60 for a in ages) and tokset & _BOY_GIRL and tokset & _DRESS_PLACE:
         cats.add("sex_offer")
+
+    # self-ad "stat card" shape: a stated age + a cm/inch measurement +
+    # a suggestive fruit emoji (banana/eggplant/peach as a body-size
+    # stand-in) — "Hi Im 18 from \U0001F1F2\U0001F1FE 17cm \U0001F34C". No
+    # "any"/"interested" ask needed here: stating your own age+size+emoji
+    # unprompted is already the ad. A bare age or a bare cm/inch mention on
+    # their own (a height, a screen size) stays clean without the emoji.
+    if (any(14 <= a <= 60 for a in ages)
+            and re.search(r"\b\d{1,2}\s*(inch|inches|in|cm)\b", norm)
+            and any(e in text for e in ("\U0001F34C", "\U0001F346", "\U0001F351"))):
+        cats.add("sex_offer")
+
+    # "any f"/"any m" (bare single-letter gender shorthand right after an
+    # "any"/"anyone" ask) is personals-ad slang in this group, same spirit
+    # as the "single f"/"single m" phrases already in relationship_dating —
+    # "Any mature f from Bangalore", "Anyone m here". Requires the bare
+    # single-letter token, not a real word, so "any feedback"/"any more"
+    # (tokenized as whole words "feedback"/"more", not "f"/"m") can't hit it.
+    if (tokset & {"any", "anyone"}) and (tokset & {"f", "m"}):
+        cats.add("relationship_dating")
 
     price = "\u20b9" in text or re.search(r"\brs\.?\s*\d", norm)
     if fancy and price and tokset & _PAID_GROUP:
