@@ -115,18 +115,33 @@ def whole_message_disguised_anchor(text):
     own (merge_split_anchors). Catching the space-separated variant too
     closes that gap.
 
-    Scoped tightly to SHORT whole messages only (the entire message, once
-    every non-letter character is stripped, must collapse to 6 letters or
-    fewer) so a real sentence that happens to contain initials ("A. D. is
-    my favorite teacher") is never touched — only a message that is
-    nothing BUT the disguised word.
+    Scoped tightly to SHORT whole messages only (the whole message, once
+    every non-letter character is stripped, must collapse down to one of
+    the known anchors) so a real sentence that happens to contain initials
+    ("A. D. is my favorite teacher") is never touched — only a message
+    that is nothing BUT the disguised word is. The overall length cap
+    (20 raw characters) keeps this from ever being tried against a real
+    paragraph; within that, the exact-collapse requirement is already
+    strict enough that no further letter-count cap is needed.
+
+    Also handles a trailing-emphasis stretch on top of the doubled-letter
+    stretch ("Adddddssss" = "Add" + a stretched "sss" for emphasis, like
+    "Yesss"): if collapsing the letters as they stand doesn't match,
+    try again with a trailing run of a single repeated letter (2+, e.g.
+    the "ssss") chopped off first.
     """
     if not text or len(text) > 20:
         return None
     letters = re.sub(r"[^a-zA-Z]", "", text).lower()
-    if not letters or len(letters) > 6:
+    if not letters:
         return None
-    return _COLLAPSED_ANCHORS.get(collapse_runs(letters))
+    got = _COLLAPSED_ANCHORS.get(collapse_runs(letters))
+    if got:
+        return got
+    trimmed = re.sub(r"(.)\1+$", "", letters)  # drop a trailing stretched-letter run
+    if trimmed and trimmed != letters:
+        return _COLLAPSED_ANCHORS.get(collapse_runs(trimmed))
+    return None
 
 
 def reconstruct_letter_spelled_anchor(text):
@@ -154,23 +169,51 @@ def reconstruct_letter_spelled_anchor(text):
         return None
     toks = tokenize(text)
     _VERB_STEMS = ("pan", "pand", "pand", "podu", "pod", "podr", "vei", "veiy")
+
+    # scoped to just "msg" for now (the confirmed real evasion, "M....g" ->
+    # "mg"): a general one-letter-deletion check over every anchor would
+    # also fire on short anchors like "pm"/"dm"/"ib"/"mes" where the
+    # result is only 1 letter long and far too likely to coincide with
+    # ordinary short words/replies. Revisit if another anchor shows the
+    # same evasion in real messages.
+    _ONE_LETTER_SHORT_ANCHORS = {"msg"}
+
+    def _is_one_letter_short(token, anchor):
+        """token == anchor with exactly one interior letter deleted
+        ("mg" from "msg"): same length-minus-one, and removing one
+        character from anchor at some position reproduces token."""
+        if anchor not in _ONE_LETTER_SHORT_ANCHORS:
+            return False
+        if len(token) != len(anchor) - 1:
+            return False
+        for p in range(len(anchor)):
+            if anchor[:p] + anchor[p + 1:] == token:
+                return True
+        return False
+
     i, n = 0, len(toks)
     while i < n:
         for anchor in ANCHORS:
             collapsed_anchor = collapse_runs(anchor)
-            if collapsed_anchor == anchor:
-                continue  # no letter to drop, nothing for this to catch
-            L = len(collapsed_anchor)
-            if L < 2 or i + L > n:
+            matched_len = None
+            if collapsed_anchor != anchor:
+                L = len(collapsed_anchor)
+                if L >= 2 and i + L <= n:
+                    candidate = toks[i:i + L]
+                    if all(len(t) == 1 for t in candidate) and "".join(candidate) == collapsed_anchor:
+                        matched_len = L
+            if matched_len is None and i < n and _is_one_letter_short(toks[i], anchor):
+                # single token with one interior letter dropped ("mg" for
+                # "msg"), not a letter-by-letter spell-out — still needs
+                # the same verb-stem safety check right after it.
+                matched_len = 1
+            if matched_len is None:
                 continue
-            candidate = toks[i:i + L]
-            if not (all(len(t) == 1 for t in candidate) and "".join(candidate) == collapsed_anchor):
+            if i + matched_len >= n:
                 continue
-            if i + L >= n:
-                continue
-            nxt = toks[i + L]
+            nxt = toks[i + matched_len]
             if nxt.startswith(_VERB_STEMS):
-                rebuilt = toks[:i] + [anchor] + toks[i + L:]
+                rebuilt = toks[:i] + [anchor] + toks[i + matched_len:]
                 return " ".join(rebuilt)
         i += 1
     return None
