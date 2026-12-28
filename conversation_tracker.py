@@ -307,6 +307,21 @@ COMMON_FILLERS = {
 _FILLERS_NORMALIZED = {_normalize_for_spam_check(f) for f in COMMON_FILLERS}
 
 
+# "Any srilankans" again and again: a short call for people repeated this
+# many times within this many minutes is spam, without waiting for 8
+CALL_BURST_COUNT = 5
+CALL_BURST_MINUTES = 30
+# words that can be added or dropped without changing the call
+_CALL_EXTRAS = {"here", "there", "inga", "iruka", "irukangala", "irukingala", "irukinga", "pa", "da", "bro", "pls", "plz"}
+
+
+def _call_key(normalized):
+    """One key for "any srilankans", "Anyone Sri Lankan here??"."""
+    text = re.sub(r"^(?:any ?one|anybody|any1|any)(?![a-z])", "", normalized)
+    words = [w for w in text.split() if w not in _CALL_EXTRAS]
+    return "any:" + "".join(words).rstrip("s")
+
+
 def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     """
     Returns True once this exact (normalized) text has been sent by this
@@ -335,6 +350,12 @@ def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     if len(normalized.split()) <= 1 or normalized in _FILLERS_NORMALIZED:
         return False
 
+    is_call = bool(_ANY_CALL_RE.search(text)) and len(normalized.split()) <= 6
+    if is_call:
+        normalized = _call_key(normalized)
+        if normalized == "any:":        # "any one here": nothing asked for
+            return False
+
     key = (chat_id, user_id)
     now = time.time()
     window_seconds = config.SPAM_WINDOW_HOURS * 3600
@@ -357,6 +378,11 @@ def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     _save_spam_history()
 
     # +1 to count the current message itself, not just prior occurrences
+    if is_call:
+        recent = sum(1 for (t, ts) in entries
+                     if t == normalized and now - ts <= CALL_BURST_MINUTES * 60)
+        if recent >= CALL_BURST_COUNT:   # entries already holds this one
+            return True
     return (matching_count + 1) >= threshold
 
 
@@ -375,9 +401,15 @@ _AD_WORDS_RE = re.compile(
     r"sale|buy|sell|selling|order|whatsapp|insta|instagram|youtube|link|links)(?![a-z])", re.I)
 
 
+# A short call for people: "Any srilankans", "Anyone from Chennai"
+_ANY_CALL_RE = re.compile(r"^\W*(any ?one|anybody|any1|any)(?![a-z])", re.I)
+
+
 def looks_promo(raw_text, has_dm_word=False):
     """Spam-shaped: links, @usernames, numbers, a DM word, friend-seeking,
     or a long message (7+ words) pasted again and again."""
     t = raw_text or ""
+    if _ANY_CALL_RE.search(t) and len(_normalize_for_spam_check(t).split()) <= 6:
+        return True
     return bool(_PROMO_RE.search(t) or _SEEKING_RE.search(t) or _AD_WORDS_RE.search(t) or has_dm_word
                 or len(_normalize_for_spam_check(t).split()) >= 7)
