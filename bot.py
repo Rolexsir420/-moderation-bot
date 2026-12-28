@@ -957,6 +957,25 @@ async def warm_peer_cache(client):
         print(f"[ERROR] warm_peer_cache failed: {type(e).__name__}: {e}")
 
 
+async def connection_watchdog():
+    """Restart the bot if Telegram stops answering (stuck "Connection lost").
+    It only exits; the server (systemd) starts it again."""
+    fails = 0
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await asyncio.wait_for(app.get_me(), timeout=30)
+            fails = 0
+        except FloodWait:
+            fails = 0          # Telegram answered, so the connection is fine
+        except Exception as e:
+            fails += 1
+            print(f"⚠️ Connection check failed {fails}/3: {type(e).__name__} {e}", flush=True)
+            if fails >= 3:
+                print("♻️ Connection is stuck, restarting the bot", flush=True)
+                os._exit(1)
+
+
 async def main():
     async with app:
         await warm_peer_cache(app)
@@ -970,7 +989,7 @@ async def main():
         asyncio.create_task(heartbeat())
         for _cid in config.TARGET_CHAT_IDS:
             asyncio.create_task(fetch_channel_messages(app, _cid))
-        await asyncio.Event().wait()
+        await connection_watchdog()
 
 
 if __name__ == "__main__":
