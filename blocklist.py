@@ -758,6 +758,35 @@ _GIF_TRADE = {"chat", "chating", "chatting", "play", "exchange", "exchang", "xch
               "sex", "hot", "nude", "boy", "boys", "video", "videocall", "call", "mood"}
 
 
+
+_WORD_BREAKERS_RE = re.compile(r"[_/\\|*₹$.\-+~^]+")
+_VIDEO_OFFER_RE = re.compile(
+    r"\b(?:(?:al?|any) (?:type|types|kind|kinds)(?: of)? |all? )(?:vid|vids|video|videos|v!ds) "
+    r"(?:dm|pm|inbox|ib|available|avl)\b(?! (?:pana|panathinga|panatha|venam|no))")
+
+
+def _is_video_offer(text):
+    t = unicodedata.normalize("NFKC", text or "").lower().replace("!", "i")
+    t = _WORD_BREAKERS_RE.sub("", t)          # "t_ype" -> "type", "d₹m" -> "dm"
+    t = " ".join(re.findall(r"[a-z]+", t))
+    # doubled letters collapse, so "all" reads "al"
+    return bool(_VIDEO_OFFER_RE.search(re.sub(r"([a-z])\1+", r"\1", t)))
+
+
+_AD_WHO_RE = re.compile(r"(?<![a-z])(aunty|aunties|anty|item|items|girl|girls|ponnu|ponunga|ponnunga|callgirl|callboy|housewife)(?:'?s)?(?![a-z])")
+_AD_UNIT_RE = re.compile(r"(?<![a-z])(shot|shots|full ?night|1 ?night|one night|per night|per hour|1 ?hour|1 ?hr)(?![a-z])")
+_AD_PRICE_RE = re.compile(r"(?<![a-z0-9])(?:rs\.? ?\d{3,}|\d+(?:\.\d)? ?k|\d{3,5}(?: ?(?:rs|rupees|/-))?)(?![a-z0-9])|₹ ?\d{3,}")
+# things that are rented or sold by the night or shot
+_AD_NOT_RE = re.compile(r"(?<![a-z])(hostel|room|rooms|pg|stay|hotel|lodge|ticket|photo|camera|cricket|match|bus|train|shoot)(?![a-z])")
+
+
+def _is_priced_sex_ad(text):
+    """Someone offered, by the shot or night, at a price."""
+    t = unicodedata.normalize("NFKC", text or "").lower()
+    return bool(_AD_WHO_RE.search(t) and _AD_UNIT_RE.search(t)
+                and _AD_PRICE_RE.search(t) and not _AD_NOT_RE.search(t))
+
+
 def is_context_hit(text):
     if not text:
         return set()
@@ -828,6 +857,12 @@ def is_context_hit(text):
                or w.startswith("satisfy") or "panni" in w and "tharen" in " ".join(words)
                for w in words)):
         out.add("severe_exploitation")
+    # videos on offer, broken up with symbols: "A_// t_ype vi_ds d₹m"
+    if _is_video_offer(text):
+        out.add("leaked_media")
+    # paid sex ad with a price: "Tirupur la aunty's iruku 1shot 2k"
+    if _is_priced_sex_ad(text):
+        out.add("sex_offer")
     # caste abbreviation used as a filter on a sexual-role ad: "Any sc
     # dominant boys" (sc/st/bc/mbc/obc + dominant/submissive + boy/girl).
     _CASTE_ABBR = {"sc", "st", "bc", "mbc", "obc"}
