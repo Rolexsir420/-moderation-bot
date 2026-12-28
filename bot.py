@@ -52,7 +52,9 @@ from trainer import (is_direct_ask, parent_explains, is_cant_complaint,
                      context_is_about_messages, mentions_someones_message, is_refusal,
                      is_strong_ask, is_asking_around, person_anchor_without_ask, is_moderation_talk, asks_for_me, innocent_reading,
                      only_add_ask, is_join_invite, scolds_asker, whole_message_disguised_anchor,
-                     reconstruct_letter_spelled_anchor)
+                     reconstruct_letter_spelled_anchor,
+    direct_solicit, is_quoting_insult, is_msg_talk,
+)
 
 weights = load_weights()
 
@@ -672,6 +674,13 @@ async def moderate(client, message: Message, is_edit=False):
 
     # --- 1. hardcoded blocklist, checked first and deterministically ---
     is_hit, categories = blocklist.check_text(text)
+    # "Yaara bro gay nu soldra": only quoting the word - delete, no action
+    if (categories and categories <= {"gender_orientation", "tamil_abusive"}
+            and is_quoting_insult(text)):
+        await send_delete_only(message)
+        await review(client, message, text, "delete", "quoted_insult",
+                     categories=categories, is_edit=is_edit)
+        return
     if is_hit:
         await apply_blocklist_action(client, message, categories, user_id)
         await review(client, message, text,
@@ -682,9 +691,23 @@ async def moderate(client, message: Message, is_edit=False):
         )
         return
 
+    # --- 1b. short direct asks: "Ibx meg", "Any teen girl for love" ---
+    solicit = None if is_refusal(text) else direct_solicit(text)
+    if solicit:
+        cmd_text = (f".delmute {format_duration(config.DM_MUTE_HOURS)}h no dm"
+                    if solicit == "dm" else ".delwarn no dating txt")
+        await send_cmd(message, cmd_text)
+        await log_to_admin(client, f"[direct-ask] user={user_id} -> {cmd_text}")
+        await review(client, message, text, "mute" if solicit == "dm" else "warn",
+                     "direct_ask", is_edit=is_edit)
+        conversation_tracker.record_message(
+            message.chat.id, message.id, user_id, message.reply_to_message_id, text, True,
+        )
+        return
+
     # --- 1a. refusals and rule talk: "Don't pm me", "DM not allowed",
     #     "dm pannathinga", "text panatha" — never a request ---
-    if is_refusal(text):
+    if is_refusal(text) or is_msg_talk(text):
         await review(client, message, text, "none", "refusal_or_rule", is_edit=is_edit)
         conversation_tracker.record_message(
             message.chat.id, message.id, user_id, message.reply_to_message_id, text, False,
