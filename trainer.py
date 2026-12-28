@@ -1872,3 +1872,69 @@ def scolds_asker(parent_text, text):
         if _anchor_base(t) and i + 1 < len(c) and c[i + 1] in _SELF_WORDS:
             return False                     # "... dm me" is an ask whatever came before
     return sum(1 for w in c if w in _SCOLD) >= 1
+
+
+# ---- short direct asks the score misses (reported from the group) ----
+def _flat(text):
+    """lowercase words only, doubled letters collapsed: "Addd chtt" -> "ad cht"."""
+    text = unicodedata.normalize("NFKC", text or "").lower()
+    return " ".join(re.findall(r"[a-z]+", re.sub(r"([a-z])\1+", r"\1", text)))
+
+
+# "Ibx meg", "Added chat me": only when that is the whole message
+_PING_RE = re.compile(
+    r"(?:(?:pls|plz) )?(?:"
+    r"(?:ibx|inbox|ib) (?:meg|msg|mesage|me|pm)"
+    r"|(?:ad|aded) (?:cht|chat) me"
+    r"|(?:ad|aded) me (?:to |in )?(?:cht|chat)"
+    r")(?: (?:me|pls|plz|pa|da|bro|pannu|panunga))*")
+# "thaniya pesunga stickers tharen": offering something for a private talk
+_PRIVATE_OFFER_RE = re.compile(
+    r"\bt(?:h)?aniyah?a? pes\w*\b.*\bthar(?:a|e|en|an|uven|uva|om)\b(?! mat)")
+# "Any teen girl for love": looking for a partner
+_PARTNER_CALL_RE = re.compile(
+    r"\bany ?(?:one )?(?:\w+ ){0,2}?(?:girls?|boys?|ponu|aunty|female|male|f|m) "
+    r"(?:\w+ )?(?:for|4) (?:love|luv|lov|dating|date|relationship|romance|night)\b")
+
+
+# "I want tamil aunty for chatting", "aunty venum chat panna"
+_WHO = r"(?:aunty|aunties|anty|girls?|gf|bf|female|ponu|boys?|housewife)"
+_WANT_CHAT_RE = re.compile(
+    r"\b(?:want|ned|loking for) (?:(?:a|an|any|one|tamil|some) ){0,3}" + _WHO +
+    r" (?:(?:for|to) )?(?:chat|chating|talk|talking)\b(?! (?:team|gpt|app))"
+    r"|\b" + _WHO + r" (?:venum|vena?um) (?:chat|pesa|pesu)\w*"
+    r"|\b(?:chat pana|chating pana|pesa) (?:\w+ )?" + _WHO + r" venum\b")
+_NOT_WANTED_RE = re.compile(r"\b(?:don t|dont|not|no|never)\b")
+
+
+def direct_solicit(text):
+    """"dm" (mute), "dating" (warn) or None."""
+    flat = _flat(text)
+    if _PING_RE.fullmatch(flat) or _PRIVATE_OFFER_RE.search(flat):
+        return "dm"
+    wanted = _WANT_CHAT_RE.search(flat)
+    if _PARTNER_CALL_RE.search(flat) or (
+            wanted and not _NOT_WANTED_RE.search(flat[:wanted.start()])):
+        return "dating"
+    return None
+
+
+# "Yaara bro gay nu soldra": asking or reporting who is calling whom that
+_QUOTED_INSULT_RE = re.compile(
+    r"\b(?:yar|yara|yaru|yarda|yarapa|ena|yena|enaya|avan|ava|ivan|iva|avanga)\b"
+    r".*\b(?:nu|nnu) (?:sol(?:ra|ran|ranga|raru|dra|dran|dranga|riya|ringa|lura|luran)|son(?:a|an|anga|inga))\b")
+
+
+def is_quoting_insult(text):
+    return bool(_QUOTED_INSULT_RE.search(_flat(text)))
+
+
+# "naan msg anupirunthen" (I had sent a msg), "msg paakala" (didn't see it):
+# talk about a message, not a request. Only when that is the whole message.
+_MSG_TALK_RE = re.compile(
+    r"(?:(?:naan|nan|na|njan|en|ungaluku|unaku) )?(?:oru )?(?:msg|mesage) "
+    r"(?:paakala|pakala|paakale|pakale|anupirunth?en|anupi irunth?en|ayachirunu)")
+
+
+def is_msg_talk(text):
+    return bool(_MSG_TALK_RE.fullmatch(_flat(text)))
