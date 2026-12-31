@@ -1877,7 +1877,8 @@ def scolds_asker(parent_text, text):
 # ---- short direct asks the score misses (reported from the group) ----
 def _flat(text):
     """lowercase words only, doubled letters collapsed: "Addd chtt" -> "ad cht"."""
-    text = unicodedata.normalize("NFKC", text or "").lower()
+    text = unicodedata.normalize("NFKD", text or "").lower()
+    text = re.sub("[\u0300-\u036f]", "", text)
     return " ".join(re.findall(r"[a-z]+", re.sub(r"([a-z])\1+", r"\1", text)))
 
 
@@ -1887,10 +1888,70 @@ _PING_RE = re.compile(
     r"(?:ibx|inbox|ib) (?:meg|msg|mesage|me|pm)"
     r"|(?:ad|aded) (?:cht|chat) me"
     r"|(?:ad|aded) me (?:to |in )?(?:cht|chat)"
+    r"|(?:hey )?fel fre to (?:dm|msg|mesage|pm|text|ping)"
+    r"|(?:(?:ad|aded) ){1,4}me"                      # "Added add me"
+    r"|this (?:cht|chat) se"                         # "This chat see"
     r")(?: (?:me|pls|plz|pa|da|bro|pannu|panunga))*")
 # "thaniya pesunga stickers tharen": offering something for a private talk
 _PRIVATE_OFFER_RE = re.compile(
     r"\bt(?:h)?aniyah?a? pes\w*\b.*\bthar(?:a|e|en|an|uven|uva|om)\b(?! mat)")
+# "...msgpodu stikerss tharah": message me and I'll give stickers. Words are
+# often run together, so no word boundary before "msg"
+_MSG_FOR_STICKERS_RE = re.compile(
+    r"(?:msg|mesage|dm|pm) ?(?:podu|podunga|panu|panunga|anupu|anupunga)\w*\b.*"
+    r"\bstic?k(?:er|ar)s? ?thar(?:a|ah|e|en|an|uven|uva|om)\b(?! mat)")
+# "Adduh pannirkah mzghpodunga pesnuh": I've added you, message me to talk
+_ADDED_MSG_ME_RE = re.compile(
+    r"\baduh? ?panir[a-z]* ?(?:msg|mzgh?|mesage)"
+    r"|(?:msg|mzgh?|mesage) ?(?:podu|podunga|panu|panunga)\b.*\bpes(?:n|an|alam)")
+# "Addddedede pannuvegala sister": "add pannuvingala" stretched out
+_STRETCHED_ADD_RE = re.compile(
+    r"a(?:ded)(?:ed|e|de)* ?panu(?:v[ei]n?gala|ngala)(?: (?:sister|sis|bro|pls|plz|ena|enaya))*")
+# "msgeee poduu enakuuaded ungaa": message me, I added you
+_MSG_ME_RE = re.compile(
+    r"(?:(?:pls|plz) )?(?:msg|msge|dm|pm) (?:podu|podunga|panu|panunga) (?:enaku|enakum|enak)?"
+    r" ?(?:(?:ad|aded) ?(?:unga|ungala|unaku)?)?(?: (?:pls|plz|pa|da))*")
+_MSG_ME_NEEDS_RE = re.compile(r"enak|aded|enakuaded")
+# "Send hi pvt"
+_SEND_HI_RE = re.compile(
+    r"\b(?:send|sent|snd|say|ping|type|drop) (?:a |me )?(?:hi|hai|hy|helo) (?:(?:in|on|to) )?(?:my )?"
+    r"(?:pvt|private|pv|pm|dm|inbox|ib)\b"
+    # "Say hi in my chat"
+    r"|\b(?:say|ping|type|drop) (?:a )?(?:hi|hai|hy|helo) (?:(?:in|on|to|at) )?my (?:cht|chat)\b")
+# "Cht pogla", "va chat polam": shall we go to private chat
+_GO_CHAT_RE = re.compile(
+    r"(?:(?:va|vanga|hi|hey|nama|namba|oru) )*(?:(?:private|pvt) )?(?:cht|chat) (?:ku )?"
+    r"po(?:g|ga)?la(?:m|ma)?(?: (?:va|ah|pa|da|sis|bro|pls|plz|ungaluku))*")
+# "vanga ya banana katuran": sexual come-on
+# talk about someone else saying it, not an ask: "did he say hi in my chat"
+_NOT_AN_ASK_RE = re.compile(
+    r"\b(?:did|why|who|when|he|she|they|i|naan|nan|wil|would|stop|dont|don|not|never|no|avan|ava|yen|yaru)\b")
+_SEXUAL_SHOW_RE = re.compile(r"\bbanana ?(?:katu?r(?:a|e)n|katava|katatuma|kamikava|kamikren)\b(?! nu\b)")
+# "9 inches pakkanuma guys": offering to show himself. Only when the size is
+# followed straight away by see/want, so "9 inch pizza venuma" is left alone.
+_WHO = r"(?:guys|girls|ladies|aunty|auntys|akka|ponunga|yarukavathu)"
+_FILL = r"(?:hi|hey|dei|my|en|enoda|enoda|da|di|ya|pa|bro|sis|pls|plz|dm|pm|" + _WHO + r")"
+_SIZE = r"(?:[5-9]|1[0-2]|nine|onbathu|ombathu) ?inch(?:es|s)?(?: (?:ah|iruku))*"
+_SEE = (r"par?k(?:anuma|anum a|a?riya|a?ringala|a?rengala|uriya|uringala|urengala|"
+        r"iriya|iringala|irengala|a venuma|a asaya|a asaiya)")
+_SIZE_SEE_RE = re.compile(rf"(?:{_FILL} )*{_SIZE} {_SEE}(?: {_FILL})*")
+# "venuma" alone could be a phone or a pipe, so it needs someone it is said to
+_SIZE_WANT_RE = re.compile(rf"(?:{_FILL} )*{_SIZE} (?:venuma|venum ah)(?: {_FILL})*")
+_WHO_RE = re.compile(rf"\b{_WHO}\b")
+
+
+def _size_offer(text):
+    # _flat drops digits, so this keeps them
+    plain = unicodedata.normalize("NFKD", text or "").lower()
+    plain = re.sub("[\u0300-\u036f]", "", plain)
+    plain = " ".join(re.findall(r"[a-z0-9]+", re.sub(r"([a-z])\1+", r"\1", plain)))
+    return bool(_SIZE_SEE_RE.fullmatch(plain)
+                or (_SIZE_WANT_RE.fullmatch(plain) and _WHO_RE.search(plain)))
+
+
+# "Any open mind ladies around omr"
+_OPEN_MINDED_RE = re.compile(
+    r"\bany ?(?:one )?open ?mind(?:ed)? (?:ladies|lady|girls?|aunty|female|women|woman|couples?|ponunga)\b")
 # "Any teen girl for love": looking for a partner
 _PARTNER_CALL_RE = re.compile(
     r"\bany ?(?:one )?(?:\w+ ){0,2}?(?:girls?|boys?|ponu|aunty|female|male|f|m) "
@@ -1907,13 +1968,67 @@ _WANT_CHAT_RE = re.compile(
 _NOT_WANTED_RE = re.compile(r"\b(?:don t|dont|not|no|never)\b")
 
 
+# "chat pogala" alone can mean "shall we go to chat?" or "chat isn't moving"
+_BARE_CHAT_RE = re.compile(r"(?:cht|chat) po(?:g|ga)?la")
+_QUIET_CHAT_RE = re.compile(
+    r"\b(?:ded|dead|slow|bore|boring|mok?a|silent|amaidhi|amaithi|yarum|yaarum|no one|nobody|"
+    r"pesala|pesamatrang\w*|pesa matrang\w*|msg varala|run agala|group|grp|gc|net|network|server)\b")
+_FLIRTY = "👀✨🌷🌹😘😍🥰😉😜🙈💕💋😏🫣❤"
+# what people say when they are getting to know someone to take them private
+_APPROACH_RE = re.compile(
+    r"\b(?:u|ur|your|unga|un) (?:name|age|from|place|per|peru)\b"
+    r"|\b(?:are |r )?(?:u|you) single\b|\bsingle ah\b|\basl\b"
+    r"|\bhi (?:dear|da chelam|chelam|baby|sweety|cutie)\b|\bpvt\b|\bdm\b")
+
+
+def chat_invite_in_context(text, replied_to_other, nearby_texts, own_recent=()):
+    """For a bare "chat pogala": read the situation the way a person would."""
+    if any(_QUIET_CHAT_RE.search(_flat(t)) for t in nearby_texts if t):
+        return False                              # talking about a quiet chat
+    if replied_to_other:                          # said to one person
+        return True
+    if any(c in text for c in _FLIRTY):
+        return True
+    for earlier in own_recent:                    # what this member did just before
+        flat = _flat(earlier)
+        if _APPROACH_RE.search(flat) or _BARE_CHAT_RE.fullmatch(flat):
+            return True                           # getting personal, or asking again
+    return False
+
+
+# "pesalama", "free ah irukingala": friendly on their own, so a stronger clue
+# is needed than just replying to someone
+_SOFT_TALK_RE = re.compile(
+    r"(?:(?:nama|namba|nenga|ni) )?(?:pesala(?:m|ma)?|fre ah?(?: (?:iruka|irukiya|irukingala|irukengala))?)"
+    r"(?: (?:va|pa|da|bro|sis))*")
+
+
+def talk_invite_in_context(text, own_recent=()):
+    if any(c in text for c in _FLIRTY):
+        return True
+    return any(_APPROACH_RE.search(_flat(t)) for t in own_recent)
+
+
 def direct_solicit(text):
-    """"dm" (mute), "dating" (warn) or None."""
+    """"dm" (mute), "sexual" (mute), "dating" (warn), "maybe_chat" or None."""
     flat = _flat(text)
-    if _PING_RE.fullmatch(flat) or _PRIVATE_OFFER_RE.search(flat):
+    if _SEXUAL_SHOW_RE.search(flat) or _size_offer(text):
+        return "sexual"
+    if _BARE_CHAT_RE.fullmatch(flat):
+        return "maybe_chat"                           # needs the situation
+    if _SOFT_TALK_RE.fullmatch(flat):
+        return "maybe_talk"
+    sent_hi = _SEND_HI_RE.search(flat)
+    if _GO_CHAT_RE.fullmatch(flat) or (
+            sent_hi and not _NOT_AN_ASK_RE.search(flat[:sent_hi.start()])) or (
+            _MSG_ME_RE.fullmatch(flat) and _MSG_ME_NEEDS_RE.search(flat)):
+        return "dm"
+    if (_PING_RE.fullmatch(flat) or _PRIVATE_OFFER_RE.search(flat)
+            or _MSG_FOR_STICKERS_RE.search(flat)
+            or _ADDED_MSG_ME_RE.search(flat) or _STRETCHED_ADD_RE.fullmatch(flat)):
         return "dm"
     wanted = _WANT_CHAT_RE.search(flat)
-    if _PARTNER_CALL_RE.search(flat) or (
+    if _PARTNER_CALL_RE.search(flat) or _OPEN_MINDED_RE.search(flat) or (
             wanted and not _NOT_WANTED_RE.search(flat[:wanted.start()])):
         return "dating"
     return None
@@ -1936,5 +2051,16 @@ _MSG_TALK_RE = re.compile(
     r"(?:paakala|pakala|paakale|pakale|anupirunth?en|anupi irunth?en|ayachirunu)")
 
 
+# "ithana per dm panringale da" (so many people are DMing!): a remark about
+# others, unless the message also asks for something
+_HOW_MANY_DM_RE = re.compile(
+    r"\b(?:ithana|ithanai|athana|ethana|evlo|evalo|yevlo|ivlo|avlo) (?:per|peru|peruda|pasanga)\b"
+    r".*\b(?:dm|msg|pm|mesage) ?pan(?:ringale|uringale|reengale|rangale|uranga|urangale|ranga|ringa)\b")
+_ASKS_RE = re.compile(r"\b(?:panunga|panu|anupunga|anupu|enaku|enakum|va|vanga)\b")
+
+
 def is_msg_talk(text):
-    return bool(_MSG_TALK_RE.fullmatch(_flat(text)))
+    flat = _flat(text)
+    if _MSG_TALK_RE.fullmatch(flat):
+        return True
+    return bool(_HOW_MANY_DM_RE.search(flat) and not _ASKS_RE.search(flat))
