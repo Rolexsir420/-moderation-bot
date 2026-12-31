@@ -34,6 +34,7 @@ Pipeline per message:
 
 import asyncio
 import re
+import time
 import os
 from datetime import datetime, timezone, timedelta
 
@@ -46,6 +47,10 @@ import config
 import blocklist
 import conversation_tracker
 import strikes
+import unicodedata
+import unicode_fold
+import bio_check
+import sticker_check
 import review_log
 from predict import classify, load_weights
 from trainer import (is_direct_ask, parent_explains, is_cant_complaint,
@@ -53,7 +58,7 @@ from trainer import (is_direct_ask, parent_explains, is_cant_complaint,
                      is_strong_ask, is_asking_around, person_anchor_without_ask, is_moderation_talk, asks_for_me, innocent_reading,
                      only_add_ask, is_join_invite, scolds_asker, whole_message_disguised_anchor,
                      reconstruct_letter_spelled_anchor,
-    direct_solicit, is_quoting_insult, is_msg_talk,
+    direct_solicit, is_quoting_insult, is_msg_talk, chat_invite_in_context, talk_invite_in_context,
 )
 
 weights = load_weights()
@@ -159,12 +164,47 @@ def _sender_name(message):
                                 getattr(user, "username", None)) if x)
 
 
+# names written joined up: "sexseller", "SexVideos"
+_NAME_JOINED_RE = re.compile(r"(?:sex|xxx|nude|porn|desi|adult)[ _.-]?(?:seller|selling|video|videos|vid|vids|collection|leaks?|chat)")
+_NAME_SPACED_RE = re.compile(r"(?<![a-z])(?:[a-z][ ._|*-]){2,}[a-z](?![a-z])")
+
+
+# decorative "fonts" that unicode_fold does not cover
+_AZ = "abcdefghijklmnopqrstuvwxyz"
+_FONT_TABLE = {}
+for _letters in ("₳฿₵ĐɆ₣₲ⱧłJ₭Ⱡ₥₦Ø₱QⱤ₴₮ɄV₩ӾɎⱫ",       # currency style
+                 "卂乃匚ᗪ乇千Ꮆ卄丨ﾌҜㄥ爪几ㄖ卩Ɋ尺丂ㄒㄩᐯ山乂ㄚ乙",       # CJK style
+                 "ค๒ς๔єŦﻮђเןкɭ๓ภ๏קợгรՇยשฬאץչ"):          # Thai style
+    for _ch, _plain in zip(_letters, _AZ):
+        if not _ch.isascii():
+            _FONT_TABLE.setdefault(ord(_ch), _plain)
+for _i, _plain in enumerate(_AZ):
+    _FONT_TABLE[0x1F1E6 + _i] = _plain                        # regional 🇸🇪🇽
+    _FONT_TABLE[0x1F110 + _i] = _plain                        # 🄐
+    _FONT_TABLE[0x249C + _i] = _plain                         # ⒜
+
+
+def _plain_name(name):
+    """Any letter style, decorations and "S E X" back to ordinary letters."""
+    text = name.translate(_FONT_TABLE)
+    text = unicodedata.normalize("NFKD", unicode_fold.fold(unicodedata.normalize("NFKC", text)))
+    # strike-through, underline, zalgo marks and invisible characters
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Me", "Cf"))
+    plain = unicode_fold.fold(text).lower()
+    # S❤e❤x: a symbol between letters counts as a space
+    plain = "".join(" " if unicodedata.category(c) in ("So", "Sk") else c for c in plain)
+    plain = re.sub(r" {3,}", "  ", plain)
+    return _NAME_SPACED_RE.sub(lambda m: re.sub(r"[^a-z]", "", m.group()), plain)
+
+
 def _strong_name(message):
     """Adult/swap/collection/seller name. Game sellers ("FF seller id") never count."""
-    name = _sender_name(message)
+    raw = _sender_name(message)
+    name = _plain_name(raw)
     if _NAME_GAME_RE.search(name):
         return False
-    return bool(_NAME_STRONG_RE.search(name))
+    return bool("\U0001F51E" in raw or _NAME_STRONG_RE.search(name)
+                or _NAME_JOINED_RE.search(name))
 
 
 def _ad_escalates(message, user_id):
@@ -454,9 +494,34 @@ async def _manual_delete_only(client, message: Message):
     await send_delete_only(target)
 
 
+_commanded = set()     # (chat id, message id) that already got a command
+
+
+async def check_member_bio(client, message):
+    """Group link in the sender's bio or name: mute, and say why."""
+    user = message.from_user
+    if (len(_commanded) > 5000):
+        _commanded.clear()
+    if (user is None or user.is_self or user.is_bot
+            or message.chat.id not in config.TARGET_CHAT_IDS
+            or (message.chat.id, message.id) in _commanded
+            or user.id in await get_admin_ids(client, message.chat.id)):
+        return
+    where = await bio_check.find_group_link(client, user, config.TARGET_CHAT_IDS)
+    if not where:
+        return
+    what = ("your group link in the channel of your bio" if where == "channel"
+            else f"the group link in your {where}")
+    cmd_text = (f".delmute {format_duration(config.DM_MUTE_HOURS)}h "
+                f"remove {what}")
+    await send_cmd(message, cmd_text)
+    await log_to_admin(client, f"[bio] user={user.id} group link in {where} -> {cmd_text}")
+
+
 async def send_cmd(message, cmd_text):
     """Reply with the Oreo Queen command; a failure is printed, not hidden."""
     global _acted
+    _commanded.add((message.chat.id, message.id))
     try:
         await message.reply_text(cmd_text)
         _acted += 1
@@ -565,6 +630,14 @@ async def _run_fetched(client, raw_message, users, chats, is_edit):
         return
     try:
         m = await Message._parse(client, raw_message, users, chats, replies=0)
+        if m.sticker:
+            if await STICKERS(client, m) and not is_edit:
+                _polled += 1
+                await handle_sticker(client, m)
+            return
+        if m.reply_markup and m.from_user and m.from_user.is_bot:
+            await confirm_block(client, m)
+            return
         if not await MODERATED(client, m):
             return
         _polled += 1
@@ -577,11 +650,112 @@ async def _run_fetched(client, raw_message, users, chats, is_edit):
               f"{type(e).__name__}: {e}", flush=True)
 
 
+# --- stickers that advertise a group --------------------------------------
+STICKERS = filters.group & filters.sticker & ~filters.bot
+BLOCK_CMD = "/block"
+BLOCK_WAIT_SECONDS = 5 * 60
+_blocks = {}        # (chat id, sticker msg id) -> {"sent": our /block msg id, "at": time}
+_YES_RE = re.compile(r"\byes\b|\bconfirm\b|\u2705", re.I)
+
+
+@app.on_message(STICKERS)
+async def handle_sticker(client, message: Message):
+    user = message.from_user
+    chat_id = message.chat.id
+    if not _first_time(chat_id, message.id, False):
+        return
+    if (user is None or user.is_self or user.is_bot or chat_id not in config.TARGET_CHAT_IDS
+            or not sticker_check.is_on(chat_id)
+            or user.id in await get_admin_ids(client, chat_id)):
+        return
+    if not await sticker_check.find_group(client, message.sticker, config.TARGET_CHAT_IDS):
+        return
+    global _acted
+    for key in [k for k, v in _blocks.items() if time.time() - v["at"] > BLOCK_WAIT_SECONDS]:
+        del _blocks[key]
+    block = _blocks[(chat_id, message.id)] = {"sent": None, "at": time.time()}
+    try:
+        block["sent"] = (await message.reply_text(BLOCK_CMD)).id
+        _acted += 1
+    except Exception as e:
+        del _blocks[(chat_id, message.id)]
+        print(f"[ERROR] could not send {BLOCK_CMD}: {type(e).__name__}: {e}", flush=True)
+        return
+    await log_to_admin(client, f"[sticker] user={user.id} group username on sticker pack -> {BLOCK_CMD}")
+
+
+def _waiting_block(message):
+    """Which of our /block requests is this bot message answering?"""
+    for (chat_id, sticker_id), block in _blocks.items():
+        if chat_id != message.chat.id or time.time() - block["at"] > BLOCK_WAIT_SECONDS:
+            continue
+        reply_to = message.reply_to_message_id
+        if reply_to in (sticker_id, block["sent"]) and reply_to is not None:
+            return chat_id, sticker_id
+        if (reply_to is None and time.time() - block["at"] < 60
+                and "block" in (message.text or message.caption or "").lower()):
+            return chat_id, sticker_id
+    return None
+
+
+@app.on_message(filters.group & filters.bot, group=1)
+@app.on_edited_message(filters.group & filters.bot, group=1)
+async def confirm_block(client, message: Message):
+    """Press "Yes" when the group bot asks to confirm OUR /block. Nothing else."""
+    rows = getattr(message.reply_markup, "inline_keyboard", None)
+    if not rows or not _blocks:
+        return
+    yes = next((b.text for row in rows for b in row if _YES_RE.search(b.text or "")), None)
+    if not yes:
+        return
+    key = _waiting_block(message)
+    if key is None and any(b["sent"] is None for b in _blocks.values()):
+        await asyncio.sleep(2)          # answered before our own send returned
+        key = _waiting_block(message)
+    if key is None or _blocks.pop(key, None) is None:
+        return
+    try:
+        await message.click(yes)
+    except TimeoutError:
+        pass                            # pressed; the bot just did not answer back
+    except Exception as e:
+        print(f"[ERROR] could not press '{yes}': {type(e).__name__}: {e}", flush=True)
+        return
+    print(f"[sticker] pressed '{yes}' in chat {message.chat.id}", flush=True)
+
+
+_STICKER_MODE_RE = re.compile(r"\s*/(allow|disallow)pubstic(?:@\w+)?\s*", re.I)
+
+
+async def sticker_mode_command(client, message):
+    """/allowpubstic and /disallowpubstic, from you or a group admin."""
+    order = _STICKER_MODE_RE.fullmatch(message.text or "")
+    chat_id = message.chat.id
+    if not order or chat_id not in config.TARGET_CHAT_IDS:
+        return False
+    user = message.from_user
+    anonymous_admin = getattr(getattr(message, "sender_chat", None), "id", None) == chat_id
+    if not anonymous_admin and (user is None or not (
+            user.is_self or user.id in await get_admin_ids(client, chat_id))):
+        return False                        # a member's message: checked as usual
+    on = order.group(1).lower() == "allow"
+    sticker_check.set_on(chat_id, on)
+    print(f"[sticker] check {'ON' if on else 'OFF'} in chat {chat_id}", flush=True)
+    try:
+        await message.reply_text(f"Sticker check is {'ON' if on else 'OFF'}.")
+    except Exception as e:
+        print(f"[ERROR] could not confirm sticker mode: {type(e).__name__}: {e}", flush=True)
+    return True
+
+
 @app.on_message(MODERATED)
 async def handle_group_message(client, message: Message):
     if not _first_time(message.chat.id, message.id, False):
         return
+    if await sticker_mode_command(client, message):
+        return
     await moderate(client, message, is_edit=False)
+    await check_member_bio(client, message)
 
 
 @app.on_edited_message(MODERATED)
@@ -693,12 +867,38 @@ async def moderate(client, message: Message, is_edit=False):
 
     # --- 1b. short direct asks: "Ibx meg", "Any teen girl for love" ---
     solicit = None if is_refusal(text) else direct_solicit(text)
+    if solicit == "maybe_chat":
+        # who is it said to, and what was being talked about?
+        parent = message.reply_to_message
+        parent_user = getattr(parent, "from_user", None)
+        replied_to_other = bool(message.reply_to_message_id) and (
+            getattr(parent_user, "id", None) != user_id)
+        nearby = conversation_tracker.get_recent_chat_texts(
+            message.chat.id, user_id, within_seconds=180, n=5)
+        if message.reply_to_message_id:
+            nearby = nearby + [(await get_parent_text(client, message)) or ""]
+        own_recent = conversation_tracker.get_recent_texts(
+            message.chat.id, user_id, exclude_msg_id=message.id, n=3)
+        if not chat_invite_in_context(text, replied_to_other, nearby, own_recent):
+            await review(client, message, text, "none", "chat_pogala_no_clue", is_edit=is_edit)
+            conversation_tracker.record_message(
+                message.chat.id, message.id, user_id, message.reply_to_message_id, text, False,
+            )
+            return
+        solicit = "dm"
+    if solicit == "maybe_talk":
+        # without a clue it is ordinary talk: the usual checks carry on
+        own_recent = conversation_tracker.get_recent_texts(
+            message.chat.id, user_id, exclude_msg_id=message.id, n=3)
+        solicit = "dm" if talk_invite_in_context(text, own_recent) else None
     if solicit:
-        cmd_text = (f".delmute {format_duration(config.DM_MUTE_HOURS)}h no dm"
-                    if solicit == "dm" else ".delwarn no dating txt")
+        mute = f".delmute {format_duration(config.DM_MUTE_HOURS)}h"
+        cmd_text = {"dm": f"{mute} no dm",
+                    "sexual": f"{mute} no 18+ talk in groupchat",
+                    "dating": ".delwarn no dating txt"}[solicit]
         await send_cmd(message, cmd_text)
         await log_to_admin(client, f"[direct-ask] user={user_id} -> {cmd_text}")
-        await review(client, message, text, "mute" if solicit == "dm" else "warn",
+        await review(client, message, text, "warn" if solicit == "dating" else "mute",
                      "direct_ask", is_edit=is_edit)
         conversation_tracker.record_message(
             message.chat.id, message.id, user_id, message.reply_to_message_id, text, True,
