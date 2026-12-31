@@ -322,6 +322,50 @@ def _call_key(normalized):
     return "any:" + "".join(words).rstrip("s")
 
 
+# An ad or "anyone for..." line often comes back slightly changed: a new
+# number, one word added, words moved around, l e t t e r s spaced out.
+# Those count together. Ordinary chat (scores, times) is never matched this way.
+SIMILAR_SHARE = 0.75           # share of words two such messages must have in common
+# the same ordinary line (4+ words) from one person this many times in the window
+PLAIN_REPEAT_THRESHOLD = 10
+_SPACED_RE = re.compile(r"(?<![a-z])(?:[a-z] ){2,}[a-z](?![a-z])", re.I)
+_LINKISH_RE = re.compile(r"https?://|t\.me|www\.|@\w", re.I)
+
+
+def _ad_key(text):
+    """"ad:..." word set for ad-like text, or None."""
+    joined = _SPACED_RE.sub(lambda m: m.group().replace(" ", ""), text)
+    if not (_AD_WORDS_RE.search(joined) or _SEEKING_RE.search(joined)
+            or _LINKISH_RE.search(joined)):
+        return None
+    words = {w for w in _normalize_for_spam_check(joined).split()
+             if not any(ch.isdigit() for ch in w)}
+    return "ad:" + " ".join(sorted(words)) if len(words) >= 4 else None
+
+
+def _similar(a, b):
+    if a == b:
+        return True
+    if not (a.startswith("ad:") and b.startswith("ad:")):
+        return False
+    x, y = set(a[3:].split()), set(b[3:].split())
+    return len(x & y) / len(x | y) >= SIMILAR_SHARE
+
+
+# Any line at all, sent this many times by one person within CALL_BURST_MINUTES
+QUICK_REPEAT_COUNT = 6
+# A line made only of these words is greeting / small talk: never spam
+_SMALL_TALK = {_RUNS_RE.sub(r"\1", w) for w in (
+    "hi hii hello hey hai vanakkam good gud morning mrng afternoon evening night nyt gm gn "
+    "summa than dhan thaan enna ena panra panre panringa panreenga panurega panurenga "
+    "pannuringa pannurenga saptiya saptingala sapdiya sapten sapdala epdi eppadi iruka "
+    "irukinga irukingala irukeenga irukken iruken nalla nallarukingala ok okay okk mm mmm hmm "
+    "ama aama illa illai seri sari da di pa ma bro sis nanba nanbi machi thala anna akka "
+    "ninga neenga nee nenga neengalum pandra pandre pandringa pandreenga pandrenga panurenga pannunga irukenga "
+    "friends frnds all everyone ellarum ellorum ellarkum yellarkum bye tc take care sweet "
+    "dreams thanks thank you welcome vanga vaanga lol haha super nice").split()}
+
+
 def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     """
     Returns True once this exact (normalized) text has been sent by this
@@ -350,11 +394,16 @@ def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     if len(normalized.split()) <= 1 or normalized in _FILLERS_NORMALIZED:
         return False
 
+    is_advert = is_self_advert(text)
     is_call = bool(_ANY_CALL_RE.search(text)) and len(normalized.split()) <= 6
     if is_call:
         normalized = _call_key(normalized)
         if normalized == "any:":        # "any one here": nothing asked for
             return False
+
+    ad_key = None if (is_call or is_advert) else _ad_key(text)
+    if ad_key:
+        normalized = ad_key
 
     key = (chat_id, user_id)
     now = time.time()
@@ -370,19 +419,27 @@ def check_and_record_duplicate(chat_id, user_id, text, promo_like=True):
     # like spam/promotion (bot.py decides: links, @usernames, numbers, DM
     # words, "anyone for friendship"-style seeking, long pasted text) count,
     # SPAM_REPEAT_THRESHOLD times within SPAM_WINDOW_HOURS.
-    if not promo_like:
-        return False
     window, threshold = window_seconds, config.SPAM_REPEAT_THRESHOLD
-    matching_count = sum(1 for (t, ts) in entries if t == normalized and now - ts <= window)
+    if not (promo_like or ad_key or is_advert):
+        if all(w in _SMALL_TALK for w in normalized.split()):
+            return False
+        # short lines only count when repeated quickly (below)
+        threshold = (max(threshold, PLAIN_REPEAT_THRESHOLD)
+                     if len(normalized.split()) >= 4 else float("inf"))
+    matching_count = sum(1 for (t, ts) in entries if _similar(t, normalized) and now - ts <= window)
     entries.append((normalized, now))
     _save_spam_history()
 
     # +1 to count the current message itself, not just prior occurrences
-    if is_call:
+    if is_call or is_advert:      # repeated quickly: no need to wait for 8
         recent = sum(1 for (t, ts) in entries
                      if t == normalized and now - ts <= CALL_BURST_MINUTES * 60)
         if recent >= CALL_BURST_COUNT:   # entries already holds this one
             return True
+    elif sum(1 for (t, ts) in entries
+             if _similar(t, normalized)
+             and now - ts <= CALL_BURST_MINUTES * 60) >= QUICK_REPEAT_COUNT:
+        return True
     return (matching_count + 1) >= threshold
 
 
@@ -403,6 +460,21 @@ _AD_WORDS_RE = re.compile(
 
 # A short call for people: "Any srilankans", "Anyone from Chennai"
 _ANY_CALL_RE = re.compile(r"^\W*(any ?one|anybody|any1|any)(?![a-z])", re.I)
+
+
+# People advertising themselves: "Tattoo artist here", "Doctor here"
+_TRADE_RE = re.compile(
+    r"(?<![a-z])(artists?|tat+oo|doctor|astrologer|jothidar|photographer|videographer|mehandi|mehendi|"
+    r"makeup|designer|developer|editor|consultant|trainer|tutor|agent|dealer|broker|seller|"
+    r"tailor|painter|plumber|electrician|advocate|lawyer|masseur|massage|therapist|dj|chef)"
+    r"(?![a-z])", re.I)
+_OFFER_HERE_RE = re.compile(r"(?<![a-z])(here|available|avl|iruken|irukken|service)(?![a-z])", re.I)
+
+
+def is_self_advert(text):
+    t = unicodedata.normalize("NFKC", text or "")
+    return bool(len(t.split()) <= 8 and "?" not in t
+                and _TRADE_RE.search(t) and _OFFER_HERE_RE.search(t))
 
 
 def looks_promo(raw_text, has_dm_word=False):
