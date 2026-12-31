@@ -773,6 +773,36 @@ def _is_video_offer(text):
     return bool(_VIDEO_OFFER_RE.search(re.sub(r"([a-z])\1+", r"\1", t)))
 
 
+_XXX_ASK_RE = re.compile(
+    r"(?<![a-z])xx+(?![a-z])(?:\s+[a-z]+){0,2}?\s+"
+    r"(?:tha+n?g+a+|kudu[a-z]*|anupu[a-z]*|anupi[a-z]*|send|share|venum)(?![a-z])")
+
+_PAY_RE = re.compile(r"(?<![a-z])(g ?pay|phone ?pe|paytm|payment|pay pan[a-z]*|amount)(?![a-z])")
+_VIDEO_GIVE_RE = re.compile(
+    r"(?<![a-z])(?:video|videos|vid|vids|nudes?|video ?call)(?: ?call)? +(?:[a-z]+ +)?"
+    r"(?:tharen|tharuven|tharom|anupuren|anupren|anupuven|kaatren|katuren|kaaturen|varen|available)(?![a-z])")
+_VIDEO_NOT_RE = re.compile(r"(?<![a-z])(marriage|wedding|birthday|match|movie|class|course|tutorial|editing|edit|game)(?![a-z])")
+
+
+def _is_pay_for_video(text):
+    t = unicodedata.normalize("NFKC", text or "").lower()
+    return bool(_PAY_RE.search(t) and _VIDEO_GIVE_RE.search(t) and not _VIDEO_NOT_RE.search(t))
+
+
+_GROUP_SEX_RE = re.compile(r"(?<![a-z])(mff|mfm|ffm|mmf|threesome|3some)(?![a-z])")
+_SEEKING_RE = re.compile(r"(?<![a-z])(interested|looking|seeking|dm|couple|venum|join)(?![a-z])")
+_JERK_TALK_RE = re.compile(
+    r"(?<![a-z])(?:heroine?s?|actress|aunty|item|figure)s? +(?:pathi|patti) +"
+    r"(?:pesi[a-z]*|pesa[a-z]*) +adik+[a-z]*")
+
+
+def _is_sex_invite(text):
+    t = unicodedata.normalize("NFKC", text or "").lower()
+    if _GROUP_SEX_RE.search(t) and _SEEKING_RE.search(t):
+        return True
+    return bool(_JERK_TALK_RE.search(t))
+
+
 _AD_WHO_RE = re.compile(r"(?<![a-z])(aunty|aunties|anty|item|items|girl|girls|ponnu|ponunga|ponnunga|callgirl|callboy|housewife)(?:'?s)?(?![a-z])")
 _AD_UNIT_RE = re.compile(r"(?<![a-z])(shot|shots|full ?night|1 ?night|one night|per night|per hour|1 ?hour|1 ?hr)(?![a-z])")
 _AD_PRICE_RE = re.compile(r"(?<![a-z0-9])(?:rs\.? ?\d{3,}|\d+(?:\.\d)? ?k|\d{3,5}(?: ?(?:rs|rupees|/-))?)(?![a-z0-9])|₹ ?\d{3,}")
@@ -860,6 +890,15 @@ def is_context_hit(text):
     # videos on offer, broken up with symbols: "A_// t_ype vi_ds d₹m"
     if _is_video_offer(text):
         out.add("leaked_media")
+    # asking for porn: "Xxx erunda thagaa plss"
+    if _XXX_ASK_RE.search(unicodedata.normalize("NFKC", text or "").lower()):
+        out.add("media_offer")
+    # "gpay pannunga video tharen": pay me and I send videos
+    if _is_pay_for_video(text):
+        out.add("sex_offer")
+    # "MFF experience ... couple or woman", "heroin pathi pesitte adikkalam"
+    if _is_sex_invite(text):
+        out.add("sex_offer")
     # paid sex ad with a price: "Tirupur la aunty's iruku 1shot 2k"
     if _is_priced_sex_ad(text):
         out.add("sex_offer")
